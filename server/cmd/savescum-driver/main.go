@@ -34,23 +34,75 @@ type SwarmProfile struct {
 	EnableFutureWatches bool
 }
 
+func resolveWorkloadEngine() string {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("SAVESCUM_WORKLOAD_ENGINE")))
+	switch raw {
+	case "legacy":
+		return "legacy"
+	case "swarm", "libhegel", "hegel":
+		return "swarm"
+	default:
+		return "swarm"
+	}
+}
+
+func legacyProfile() SwarmProfile {
+	return SwarmProfile{
+		WriteWorkers:        4,
+		WritePaceMs:         2,
+		KeySpace:            8,
+		EnableDeletes:       true,
+		EnableCompaction:    true,
+		EnableLinReads:      true,
+		ReadWorkers:         2,
+		EnableFutureWatches: true,
+	}
+}
+
 func sampleSwarmProfile() SwarmProfile {
 	writeWorkerChoices := []int{1, 2, 4, 8}
 	writePaceChoices := []int{0, 2, 8, 25}
 	keySpaceChoices := []int{2, 8, 32}
 	readWorkerChoices := []int{1, 4}
 
+	allOn := (savescum.RandomU32() % 100) < 15
 	p := SwarmProfile{
 		WriteWorkers:        writeWorkerChoices[savescum.RandomU32()%uint32(len(writeWorkerChoices))],
 		WritePaceMs:         writePaceChoices[savescum.RandomU32()%uint32(len(writePaceChoices))],
 		KeySpace:            keySpaceChoices[savescum.RandomU32()%uint32(len(keySpaceChoices))],
-		EnableDeletes:       (savescum.RandomU32() & 1) == 1,
-		EnableCompaction:    (savescum.RandomU32() & 1) == 1,
-		EnableLinReads:      (savescum.RandomU32() & 1) == 1,
+		EnableDeletes:       allOn || (savescum.RandomU32()&1) == 1,
+		EnableCompaction:    allOn || (savescum.RandomU32()&1) == 1,
+		EnableLinReads:      allOn || (savescum.RandomU32()&1) == 1,
 		ReadWorkers:         readWorkerChoices[savescum.RandomU32()%uint32(len(readWorkerChoices))],
-		EnableFutureWatches: (savescum.RandomU32() & 1) == 1,
+		EnableFutureWatches: allOn || (savescum.RandomU32()&1) == 1,
 	}
 	return p
+}
+
+func emitSwarmFeatureTelemetry(p SwarmProfile) {
+	features := []struct {
+		name string
+		on   bool
+	}{
+		{"deletes", p.EnableDeletes},
+		{"compaction", p.EnableCompaction},
+		{"lin_reads", p.EnableLinReads},
+		{"future_watches", p.EnableFutureWatches},
+	}
+	enabled := make([]string, 0, len(features))
+	for _, f := range features {
+		if f.on {
+			enabled = append(enabled, f.name)
+			savescum.Explore("swarm_feature_on", f.name)
+		} else {
+			savescum.Explore("swarm_feature_off", f.name)
+		}
+	}
+	key := "none"
+	if len(enabled) > 0 {
+		key = strings.Join(enabled, "_")
+	}
+	savescum.Explore("workload_swarm", key)
 }
 
 func (p SwarmProfile) Tag() string {
@@ -472,8 +524,17 @@ func main() {
 	log.Printf("driver: all %d member watches synced; signaling setup_complete", len(members))
 	savescum.SetupComplete()
 
-	for {
-		profile := sampleSwarmProfile()
-		runSwarmEpoch(profile, 1500*time.Millisecond, members, quorumCli, &maxCommittedRev)
+	engine := resolveWorkloadEngine()
+	savescum.Explore("workload_engine", engine)
+
+	var profile SwarmProfile
+	if engine == "legacy" {
+		profile = legacyProfile()
+	} else {
+		profile = sampleSwarmProfile()
+		emitSwarmFeatureTelemetry(profile)
 	}
+
+	// Hold the sampled swarm configuration constant for the entire run (Groce et al., ISSTA 2012).
+	runSwarmEpoch(profile, 24*time.Hour, members, quorumCli, &maxCommittedRev)
 }
