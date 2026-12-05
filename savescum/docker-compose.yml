@@ -7,7 +7,7 @@ services:
       - /usr/local/bin/etcd
       - --name=etcd1
       - --data-dir=/var/lib/etcd
-      - --wal-dir=/var/lib/etcd-wal
+      - --wal-dir=/var/lib/etcd-wal/wal
       - --listen-peer-urls=http://0.0.0.0:2380
       - --listen-client-urls=http://0.0.0.0:2379
       - --initial-advertise-peer-urls=http://etcd1:2380
@@ -58,7 +58,7 @@ services:
       - /usr/local/bin/etcd
       - --name=etcd2
       - --data-dir=/var/lib/etcd
-      - --wal-dir=/var/lib/etcd-wal
+      - --wal-dir=/var/lib/etcd-wal/wal
       - --listen-peer-urls=http://0.0.0.0:2380
       - --listen-client-urls=http://0.0.0.0:2379
       - --initial-advertise-peer-urls=http://etcd2:2380
@@ -109,7 +109,7 @@ services:
       - /usr/local/bin/etcd
       - --name=etcd3
       - --data-dir=/var/lib/etcd
-      - --wal-dir=/var/lib/etcd-wal
+      - --wal-dir=/var/lib/etcd-wal/wal
       - --listen-peer-urls=http://0.0.0.0:2380
       - --listen-client-urls=http://0.0.0.0:2379
       - --initial-advertise-peer-urls=http://etcd3:2380
