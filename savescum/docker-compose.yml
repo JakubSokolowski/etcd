@@ -17,6 +17,8 @@ services:
       - --heartbeat-interval=100
       - --election-timeout=500
       - --snapshot-count=40
+      - --max-wals=1
+      - --max-snapshots=2
       - --auto-compaction-mode=revision
       - --auto-compaction-retention=200
       - --quota-backend-bytes=41943040
@@ -64,6 +66,8 @@ services:
       - --heartbeat-interval=100
       - --election-timeout=500
       - --snapshot-count=40
+      - --max-wals=1
+      - --max-snapshots=2
       - --auto-compaction-mode=revision
       - --auto-compaction-retention=200
       - --quota-backend-bytes=41943040
@@ -111,6 +115,8 @@ services:
       - --heartbeat-interval=100
       - --election-timeout=500
       - --snapshot-count=40
+      - --max-wals=1
+      - --max-snapshots=2
       - --auto-compaction-mode=revision
       - --auto-compaction-retention=200
       - --quota-backend-bytes=41943040
@@ -177,7 +183,7 @@ services:
       savescum.faults.clock_jump_min_ms: "2000"
       savescum.faults.clock_jump_max_ms: "15000"
       savescum.faults.power_loss_mode: "mixed"
-      savescum.faults.power_loss_volume_mib: "64"
+      savescum.faults.power_loss_volume_mib: "128"
       savescum.faults.swarm: "true"
 
 networks:
