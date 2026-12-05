@@ -111,19 +111,19 @@ const kvModel = new Map<string, { minSeq: number; maxSeq: number; minRev: number
 const inFlightKv = new Set<string>();
 const activeLeases = new Map<string, { leaseId: string; key: string; grantedAtMs: number; ttlMs: number }>();
 
-function observeHeader(header?: EtcdHeader, linearizable = true): void {
+function observeHeader(header?: EtcdHeader, minRevAtStart?: number): void {
   if (!header) return;
   const rev = parseIntSafe(header.revision);
   const term = parseIntSafe(header.raft_term);
-  if (linearizable && rev > 0) {
+  if (minRevAtStart !== undefined && rev > 0) {
     sdk.always(
       "etcd_monotonic_revision",
-      rev >= maxSeenRevision,
-      { observed: rev, previousMax: maxSeenRevision }
+      rev >= minRevAtStart,
+      { observed: rev, minRevAtStart }
     );
-    if (rev > maxSeenRevision) {
-      maxSeenRevision = rev;
-    }
+  }
+  if (rev > maxSeenRevision) {
+    maxSeenRevision = rev;
   }
   if (term > maxSeenTerm) {
     maxSeenTerm = term;
@@ -136,7 +136,8 @@ async function etcdPost<T>(
   path: string,
   body: Record<string, unknown>,
   timeoutMs = 1500
-): Promise<{ ok: true; data: T } | { ok: false; transient: boolean; error: string }> {
+): Promise<{ ok: true; data: T; minRevAtStart: number } | { ok: false; transient: boolean; error: string }> {
+  const minRevAtStart = maxSeenRevision;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -164,7 +165,7 @@ async function etcdPost<T>(
         );
       return { ok: false, transient, error: parsed.error };
     }
-    return { ok: true, data: parsed };
+    return { ok: true, data: parsed, minRevAtStart };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, transient: true, error: msg };
@@ -245,7 +246,7 @@ async function waitForClusterReady(): Promise<void> {
       if (r.ok && r.data.leader && r.data.leader !== "0") {
         healthyCount += 1;
         lastLeader = r.data.leader;
-        observeHeader(r.data.header, false);
+        observeHeader(r.data.header);
       }
     }
     if (healthyCount === endpoints.length) {
@@ -270,7 +271,7 @@ async function seedAccounts(): Promise<void> {
       failure: [],
     });
     if (r.ok && r.data.succeeded) {
-      observeHeader(r.data.header, true);
+      observeHeader(r.data.header, r.minRevAtStart);
       return;
     }
     await sleep(100);
@@ -296,7 +297,7 @@ async function opKvPut(): Promise<void> {
       sdk.sometimes("etcd_kv_put_transient_err", r.transient);
       return;
     }
-    observeHeader(r.data.header, true);
+    observeHeader(r.data.header, r.minRevAtStart);
     const rev = parseIntSafe(r.data.header?.revision);
     kvModel.set(key, { minSeq: seq, maxSeq: seq, minRev: Math.max(prev.minRev, rev) });
     sdk.sometimes("etcd_kv_put_ok", true);
@@ -320,7 +321,7 @@ async function opKvReadCheck(): Promise<void> {
     sdk.sometimes("etcd_kv_read_transient_err", r.transient);
     return;
   }
-  observeHeader(r.data.header, true);
+  observeHeader(r.data.header, r.minRevAtStart);
   if (inFlightKv.has(key)) return;
   const latest = kvModel.get(key);
   if (!latest || latest.minSeq !== expected.minSeq || latest.maxSeq !== expected.maxSeq) return;
@@ -373,7 +374,7 @@ async function opBankTransfer(): Promise<void> {
     range_end: prefixEnd("acct/"),
   });
   if (!readRes.ok) return;
-  observeHeader(readRes.data.header, true);
+  observeHeader(readRes.data.header, readRes.minRevAtStart);
 
   const map = new Map<string, { val: number; modRev: string }>();
   for (const kv of readRes.data.kvs ?? []) {
@@ -404,7 +405,7 @@ async function opBankTransfer(): Promise<void> {
     sdk.sometimes("etcd_txn_transient_err", txnRes.transient);
     return;
   }
-  observeHeader(txnRes.data.header, true);
+  observeHeader(txnRes.data.header, txnRes.minRevAtStart);
   if (txnRes.data.succeeded) {
     sdk.sometimes("etcd_bank_transfer_committed", true);
   } else {
@@ -432,7 +433,7 @@ async function opCasLockRace(): Promise<void> {
   let sawLoser = false;
   for (const r of results) {
     if (r.res.ok) {
-      observeHeader(r.res.data.header, true);
+      observeHeader(r.res.data.header, r.res.minRevAtStart);
       if (r.res.data.succeeded) {
         winners.push(r.owner);
       } else {
@@ -454,7 +455,7 @@ async function opCasLockRace(): Promise<void> {
       key: b64(lockKey),
     });
     if (check.ok) {
-      observeHeader(check.data.header, true);
+      observeHeader(check.data.header, check.minRevAtStart);
       const stored = unb64(check.data.kvs?.[0]?.value);
       sdk.always("etcd_cas_lock_winner_persisted", stored === winners[0], {
         epoch,
@@ -471,7 +472,7 @@ async function opLeaseCycle(): Promise<void> {
     TTL: String(ttlSec),
   });
   if (!grant.ok || !grant.data.ID) return;
-  observeHeader(grant.data.header, true);
+  observeHeader(grant.data.header, grant.minRevAtStart);
 
   const leaseId = grant.data.ID;
   const key = `lease/${leaseId}`;
@@ -481,7 +482,7 @@ async function opLeaseCycle(): Promise<void> {
     lease: leaseId,
   });
   if (!put.ok) return;
-  observeHeader(put.data.header, true);
+  observeHeader(put.data.header, put.minRevAtStart);
   activeLeases.set(key, { leaseId, key, grantedAtMs: Date.now(), ttlMs: ttlSec * 1000 });
   sdk.sometimes("etcd_lease_key_attached", true);
 
@@ -490,13 +491,13 @@ async function opLeaseCycle(): Promise<void> {
       ID: leaseId,
     });
     if (rev.ok) {
-      observeHeader(rev.data.header, true);
+      observeHeader(rev.data.header, rev.minRevAtStart);
       activeLeases.delete(key);
       const check = await etcdPost<EtcdRangeResp>(pickEndpoint(), "/v3/kv/range", {
         key: b64(key),
       });
       if (check.ok) {
-        observeHeader(check.data.header, true);
+        observeHeader(check.data.header, check.minRevAtStart);
         const present = (check.data.kvs?.length ?? 0) > 0;
         sdk.always("etcd_lease_revoke_deletes_key", !present, { key, leaseId });
         sdk.sometimes("etcd_lease_revoked", !present);
@@ -510,7 +511,7 @@ async function opVerifyAll(): Promise<void> {
   for (const ep of endpoints) {
     const status = await etcdPost<EtcdStatusResp>(ep, "/v3/maintenance/status", {}, 1000);
     if (status.ok && status.data.leader && status.data.leader !== "0") {
-      observeHeader(status.data.header, false);
+      observeHeader(status.data.header);
       if (lastLeader && status.data.leader !== lastLeader) {
         leaderSwitches += 1;
         sdk.sometimes("etcd_leader_changed", true);
@@ -524,7 +525,7 @@ async function opVerifyAll(): Promise<void> {
       range_end: prefixEnd("acct/"),
     });
     if (!res.ok) continue;
-    observeHeader(res.data.header, true);
+    observeHeader(res.data.header, res.minRevAtStart);
 
     const kvs = res.data.kvs ?? [];
     let sum = 0;
@@ -562,7 +563,7 @@ async function opVerifyAll(): Promise<void> {
       key: b64(key),
     });
     if (check.ok) {
-      observeHeader(check.data.header, true);
+      observeHeader(check.data.header, check.minRevAtStart);
       if ((check.data.kvs?.length ?? 0) === 0) {
         activeLeases.delete(key);
         sdk.sometimes("etcd_lease_expired", true);
