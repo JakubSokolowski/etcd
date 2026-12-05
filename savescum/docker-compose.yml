@@ -2,12 +2,12 @@ name: etcd-raft-eval
 
 services:
   etcd1:
-    image: quay.io/coreos/etcd:v3.5.17
+    build:
+      context: ..
+      dockerfile: savescum/etcd/Dockerfile
     command:
-      - /usr/local/bin/etcd
       - --name=etcd1
       - --data-dir=/var/lib/etcd
-      - --wal-dir=/var/lib/etcd-wal/wal
       - --listen-peer-urls=http://0.0.0.0:2380
       - --listen-client-urls=http://0.0.0.0:2379
       - --initial-advertise-peer-urls=http://etcd1:2380
@@ -18,12 +18,11 @@ services:
       - --heartbeat-interval=100
       - --election-timeout=500
       - --snapshot-count=40
-      - --max-wals=1
+      - --max-wals=2
       - --max-snapshots=2
       - --auto-compaction-mode=revision
       - --auto-compaction-retention=200
       - --quota-backend-bytes=41943040
-      - --enable-v2=false
     ports:
       - "2379"
     networks:
@@ -32,7 +31,6 @@ services:
           - etcd
     volumes:
       - etcd1_data:/var/lib/etcd
-      - etcd1_wal:/var/lib/etcd-wal
     deploy:
       resources:
         limits:
@@ -53,12 +51,12 @@ services:
       savescum.resources.max_rss_growth_mib: "96"
 
   etcd2:
-    image: quay.io/coreos/etcd:v3.5.17
+    build:
+      context: ..
+      dockerfile: savescum/etcd/Dockerfile
     command:
-      - /usr/local/bin/etcd
       - --name=etcd2
       - --data-dir=/var/lib/etcd
-      - --wal-dir=/var/lib/etcd-wal/wal
       - --listen-peer-urls=http://0.0.0.0:2380
       - --listen-client-urls=http://0.0.0.0:2379
       - --initial-advertise-peer-urls=http://etcd2:2380
@@ -69,12 +67,11 @@ services:
       - --heartbeat-interval=100
       - --election-timeout=500
       - --snapshot-count=40
-      - --max-wals=1
+      - --max-wals=2
       - --max-snapshots=2
       - --auto-compaction-mode=revision
       - --auto-compaction-retention=200
       - --quota-backend-bytes=41943040
-      - --enable-v2=false
     ports:
       - "2379"
     networks:
@@ -83,7 +80,6 @@ services:
           - etcd
     volumes:
       - etcd2_data:/var/lib/etcd
-      - etcd2_wal:/var/lib/etcd-wal
     deploy:
       resources:
         limits:
@@ -104,12 +100,12 @@ services:
       savescum.resources.max_rss_growth_mib: "96"
 
   etcd3:
-    image: quay.io/coreos/etcd:v3.5.17
+    build:
+      context: ..
+      dockerfile: savescum/etcd/Dockerfile
     command:
-      - /usr/local/bin/etcd
       - --name=etcd3
       - --data-dir=/var/lib/etcd
-      - --wal-dir=/var/lib/etcd-wal/wal
       - --listen-peer-urls=http://0.0.0.0:2380
       - --listen-client-urls=http://0.0.0.0:2379
       - --initial-advertise-peer-urls=http://etcd3:2380
@@ -120,12 +116,11 @@ services:
       - --heartbeat-interval=100
       - --election-timeout=500
       - --snapshot-count=40
-      - --max-wals=1
+      - --max-wals=2
       - --max-snapshots=2
       - --auto-compaction-mode=revision
       - --auto-compaction-retention=200
       - --quota-backend-bytes=41943040
-      - --enable-v2=false
     ports:
       - "2379"
     networks:
@@ -134,7 +129,6 @@ services:
           - etcd
     volumes:
       - etcd3_data:/var/lib/etcd
-      - etcd3_wal:/var/lib/etcd-wal
     deploy:
       resources:
         limits:
@@ -197,8 +191,5 @@ networks:
 
 volumes:
   etcd1_data: {}
-  etcd1_wal: {}
   etcd2_data: {}
-  etcd2_wal: {}
   etcd3_data: {}
-  etcd3_wal: {}
