@@ -10,7 +10,8 @@ COPY etcdctl etcdctl
 
 # Use 4 MiB WAL segments so etcd exercises WAL rotation and power-loss WAL repair
 # cleanly inside Savescum's 128 MiB crash-modeled ext4 volumes.
-RUN sed -i 's/64 \* 1000 \* 1000/4 * 1024 * 1024/' server/storage/wal/wal.go \
+RUN find /src/client -type l -delete \
+    && sed -i 's/64 \* 1000 \* 1000/4 * 1024 * 1024/' server/storage/wal/wal.go \
     && cd /src/server && CGO_ENABLED=0 go build -o /out/etcd . \
     && cd /src/etcdctl && CGO_ENABLED=0 go build -o /out/etcdctl .
 
