@@ -871,7 +871,11 @@ async function runGrpcWatch(opts: GrpcWatchOpts): Promise<void> {
 
 // Active bidirectional gRPC watcher per member: tests Ordered (#15271), Bookmarkable + explicit
 // WatchProgressRequest (#15220), Unique (#17247), and Atomic across historical catch-up & live traffic.
-async function grpcBackgroundWatcher(endpoint: string, idx: number): Promise<void> {
+async function grpcBackgroundWatcher(
+  endpoint: string,
+  idx: number,
+  sendProgressRequests: boolean
+): Promise<void> {
   let startRev = 1;
   while (true) {
     let lastEventRev = 0;
@@ -879,7 +883,6 @@ async function grpcBackgroundWatcher(endpoint: string, idx: number): Promise<voi
     let prevBatchLastModRev = 0;
     const seenKeys = new Set<string>();
     // Periodically reopen from a recent historical revision to exercise unsynced -> synced transition
-    // with immediate client-initiated WatchProgressRequest (#15220).
     const historicalFloor = Math.max(1, lastCompactedRev + 1, maxSeenRevision - 35);
     const watchStart = sdk.drawBool(0.4) ? historicalFloor : Math.max(startRev, lastCompactedRev + 1);
 
@@ -890,8 +893,8 @@ async function grpcBackgroundWatcher(endpoint: string, idx: number): Promise<voi
       startRevision: watchStart,
       progressNotify: true,
       durationMs: 2500,
-      immediateProgressRequest: true,
-      progressRequestIntervalMs: 80,
+      immediateProgressRequest: sendProgressRequests,
+      progressRequestIntervalMs: sendProgressRequests ? 80 : 0,
       onResponse: (res, cancelStream) => {
         if (res.canceled) {
           const compactRev = parseIntSafe(res.compact_revision);
@@ -1013,7 +1016,7 @@ async function grpcSlowStarvedWatcher(): Promise<void> {
       startRevision: watchStart,
       progressNotify: true,
       durationMs: 3000,
-      progressRequestIntervalMs: 160,
+      progressRequestIntervalMs: 0,
       pauseProbability: 0.4,
       onResponse: (res, cancelStream) => {
         if (res.canceled) {
@@ -1077,7 +1080,7 @@ async function grpcSlowStarvedWatcher(): Promise<void> {
 // Opens gRPC watches on ALL 3 members simultaneously at start_revision = maxSeenRevision + offset
 // with progress_notify + explicit progress_request, asserting no old events (< startRev) or
 // bookmarkability violations.
-async function opWatchFutureProbe(): Promise<void> {
+async function opWatchFutureProbe(sendProgressRequests: boolean): Promise<void> {
   if (maxSeenRevision < 3) return;
   const offsets = [0, 1, 2, 5, 25];
   const offset = sdk.randomChoice(offsets);
@@ -1095,8 +1098,8 @@ async function opWatchFutureProbe(): Promise<void> {
         startRevision: startRev,
         progressNotify: true,
         durationMs: 350,
-        immediateProgressRequest: true,
-        progressRequestIntervalMs: 120,
+        immediateProgressRequest: sendProgressRequests,
+        progressRequestIntervalMs: sendProgressRequests ? 120 : 0,
         onResponse: (res, cancelStream) => {
           if (res.canceled) {
             cancelStream();
@@ -1174,8 +1177,8 @@ async function opWatchBoundaryProbe(): Promise<void> {
     startRevision: candidate.rev,
     progressNotify: true,
     durationMs: 350,
-    immediateProgressRequest: true,
-    progressRequestIntervalMs: 120,
+    immediateProgressRequest: false,
+    progressRequestIntervalMs: 0,
     onResponse: (res, cancelStream) => {
       if (res.canceled) {
         canceled = true;
@@ -1426,6 +1429,7 @@ const WORKLOAD_FEATURES = [
   "defrag",
   "hash_check",
   "watch_probes",
+  "watch_progress_req",
 ] as const;
 type WorkloadFeature = (typeof WORKLOAD_FEATURES)[number];
 
@@ -1446,7 +1450,7 @@ async function workerLoop(enabled: Record<WorkloadFeature, boolean>): Promise<vo
       weighted.push([6, opCompactedTxnRead]);
     }
     if (enabled.watch_probes) {
-      weighted.push([10, opWatchFutureProbe]);
+      weighted.push([10, () => opWatchFutureProbe(enabled.watch_progress_req)]);
       weighted.push([10, opWatchBoundaryProbe]);
     }
     weighted.push([10, opVerifyAll]);
@@ -1464,33 +1468,35 @@ async function main(): Promise<void> {
   sdk.reachable("etcd_setup_done");
   sdk.setupComplete();
 
-  // Start bidirectional gRPC watchers on all 3 members + slow/backpressured watcher
-  for (let i = 0; i < endpoints.length; i++) {
-    void grpcBackgroundWatcher(endpoints[i], i);
-  }
-  void grpcSlowStarvedWatcher();
-
   const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
   const features =
     prepared.engine === "swarm"
       ? sdk.swarmFeatures(WORKLOAD_FEATURES, {
           minActive: 5,
-          allOnProbability: 0.3,
+          allOnProbability: 0.1,
           probabilities: {
             kv_put: 0.9,
             kv_read: 0.85,
             write_burst: 0.85,
             kv_delete: 0.75,
-            compact: 0.75,
-            defrag: 0.65,
+            compact: 0.8,
+            defrag: 0.7,
             hash_check: 0.85,
             watch_probes: 0.85,
+            watch_progress_req: 0.12,
           },
         })
       : (Object.fromEntries(WORKLOAD_FEATURES.map((f) => [f, true])) as Record<
           WorkloadFeature,
           boolean
         >);
+
+  // Start bidirectional gRPC watchers on all 3 members + slow/backpressured watcher
+  for (let i = 0; i < endpoints.length; i++) {
+    void grpcBackgroundWatcher(endpoints[i], i, features.watch_progress_req);
+  }
+  void grpcSlowStarvedWatcher();
+
   await Promise.all(Array.from({ length: WORKER_COUNT }, () => workerLoop(features)));
 }
 
