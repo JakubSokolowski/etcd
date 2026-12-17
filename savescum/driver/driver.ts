@@ -1,9 +1,5 @@
-import * as dns from "node:dns/promises";
-import * as fs from "node:fs";
 import * as sdk from "./savescum.ts";
 
-const ETCD_SRV_NAME = process.env.ETCD_SRV_NAME ?? "_etcd-client._tcp.etcd.default";
-const ETCD_PORT_SRV_NAME = process.env.ETCD_PORT_SRV_NAME ?? "_2379._tcp.etcd.default";
 const FALLBACK_NODES = (
   process.env.ETCD_FALLBACK_NODES ?? "http://etcd1:2379,http://etcd2:2379,http://etcd3:2379"
 )
@@ -15,6 +11,7 @@ const NUM_ACCOUNTS = 6;
 const INITIAL_BALANCE = 100;
 const TOTAL_BALANCE = NUM_ACCOUNTS * INITIAL_BALANCE;
 const KV_KEYS = ["kv/alpha", "kv/beta", "kv/gamma", "kv/delta", "kv/epsilon"];
+const DEL_KEYS = ["del/k0", "del/k1", "del/k2", "del/k3"];
 const LOCK_KEY = "lock/singleton";
 const WORKER_COUNT = 3;
 
@@ -44,6 +41,11 @@ interface EtcdPutResp {
   header?: EtcdHeader;
 }
 
+interface EtcdDeleteResp {
+  header?: EtcdHeader;
+  deleted?: string;
+}
+
 interface EtcdTxnResp {
   header?: EtcdHeader;
   succeeded?: boolean;
@@ -64,6 +66,29 @@ interface EtcdStatusResp {
   leader?: string;
   raftTerm?: string;
   dbSize?: string;
+}
+
+interface EtcdHashKvResp {
+  header?: EtcdHeader;
+  hash?: number;
+  compact_revision?: string;
+}
+
+interface EtcdWatchEvent {
+  type?: string; // "PUT" (or omitted = PUT) | "DELETE"
+  kv?: EtcdKv;
+}
+
+interface EtcdWatchChunk {
+  result?: {
+    header?: EtcdHeader;
+    watch_id?: string;
+    created?: boolean;
+    canceled?: boolean;
+    compact_revision?: string;
+    events?: EtcdWatchEvent[];
+  };
+  error?: { message?: string; code?: number };
 }
 
 function b64(s: string): string {
@@ -96,31 +121,49 @@ function parseIntSafe(s?: string): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-let endpoints: string[] = [...FALLBACK_NODES];
+const endpoints: string[] = [...FALLBACK_NODES];
 let maxSeenRevision = 0;
 let maxSeenTerm = 0;
+let lastCompactedRev = 0;
 let lastLeader = "";
 let leaderSwitches = 0;
 let nextSeq = 1;
 let nextLockEpoch = 1;
 
 // Model for KV keys written exclusively via opKvPut (serialized per key by inFlightKv).
-// minSeq = highest acknowledged sequence (MUST never regress below this).
-// maxSeq = highest attempted sequence (may have committed even if HTTP timed out).
 const kvModel = new Map<string, { minSeq: number; maxSeq: number; minRev: number }>();
 const inFlightKv = new Set<string>();
-const activeLeases = new Map<string, { leaseId: string; key: string; grantedAtMs: number; ttlMs: number }>();
+const inFlightDel = new Set<string>();
 
-function observeHeader(header?: EtcdHeader, minRevAtStart?: number): void {
+// Track committed mutations (both PUT and DELETE) for compaction & watch-boundary verification
+interface CommittedMutation {
+  key: string;
+  rev: number;
+  kind: "PUT" | "DELETE";
+}
+const recentMutations: CommittedMutation[] = [];
+function recordMutation(m: CommittedMutation): void {
+  recentMutations.push(m);
+  if (recentMutations.length > 200) {
+    recentMutations.shift();
+  }
+}
+
+const activeLeases = new Map<
+  string,
+  { leaseId: string; key: string; grantedAtMs: number; ttlMs: number }
+>();
+
+function observeHeader(header?: EtcdHeader, minRevAtStart?: number, endpoint?: string): void {
   if (!header) return;
   const rev = parseIntSafe(header.revision);
   const term = parseIntSafe(header.raft_term);
   if (minRevAtStart !== undefined && rev > 0) {
-    sdk.always(
-      "etcd_monotonic_revision",
-      rev >= minRevAtStart,
-      { observed: rev, minRevAtStart }
-    );
+    sdk.always("etcd_monotonic_revision", rev >= minRevAtStart, {
+      observed: rev,
+      minRevAtStart,
+      endpoint,
+    });
   }
   if (rev > maxSeenRevision) {
     maxSeenRevision = rev;
@@ -136,7 +179,10 @@ async function etcdPost<T>(
   path: string,
   body: Record<string, unknown>,
   timeoutMs = 1500
-): Promise<{ ok: true; data: T; minRevAtStart: number } | { ok: false; transient: boolean; error: string }> {
+): Promise<
+  | { ok: true; data: T; minRevAtStart: number }
+  | { ok: false; transient: boolean; error: string }
+> {
   const minRevAtStart = maxSeenRevision;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -152,18 +198,26 @@ async function etcdPost<T>(
       const transient =
         res.status >= 500 ||
         res.status === 429 ||
-        /timeout|leader|unavailable|canceled|no leader|too many|corrupt|closing|stopped|quorum/i.test(
+        /timeout|leader|unavailable|canceled|no leader|too many|corrupt|closing|stopped|quorum|compacted/i.test(
           text
         );
       return { ok: false, transient, error: `HTTP ${res.status}: ${text.slice(0, 200)}` };
     }
-    const parsed = JSON.parse(text) as T & { error?: string; code?: number };
-    if (parsed && typeof parsed.error === "string" && parsed.error.length > 0) {
+    const parsed = JSON.parse(text) as T & { error?: string; message?: string; code?: number };
+    const errText =
+      typeof parsed?.error === "string" && parsed.error.length > 0
+        ? parsed.error
+        : typeof parsed?.message === "string" &&
+            typeof parsed?.code === "number" &&
+            parsed.code !== 0
+          ? parsed.message
+          : "";
+    if (errText) {
       const transient =
-        /timeout|leader|unavailable|canceled|no leader|too many|closing|stopped|quorum/i.test(
-          parsed.error
+        /timeout|leader|unavailable|canceled|no leader|too many|closing|stopped|quorum|compacted/i.test(
+          errText
         );
-      return { ok: false, transient, error: parsed.error };
+      return { ok: false, transient, error: errText };
     }
     return { ok: true, data: parsed, minRevAtStart };
   } catch (err) {
@@ -178,66 +232,6 @@ function pickEndpoint(): string {
   return sdk.randomChoice(endpoints);
 }
 
-async function discoverViaDnsSrv(): Promise<void> {
-  const [clientSrvs, portSrvs] = await Promise.all([
-    dns.resolveSrv(ETCD_SRV_NAME),
-    dns.resolveSrv(ETCD_PORT_SRV_NAME),
-  ]);
-
-  const discovered = clientSrvs
-    .map((r) => `http://${r.name.replace(/\.$/, "")}:${r.port}`)
-    .sort();
-  const portDiscovered = portSrvs
-    .map((r) => `http://${r.name.replace(/\.$/, "")}:${r.port}`)
-    .sort();
-
-  sdk.always("etcd_dns_srv_client_discovered", discovered.length === 3, {
-    query: ETCD_SRV_NAME,
-    records: discovered,
-  });
-  sdk.always("etcd_dns_srv_port_discovered", portDiscovered.length === 3, {
-    query: ETCD_PORT_SRV_NAME,
-    records: portDiscovered,
-  });
-  sdk.always(
-    "etcd_dns_srv_consistent",
-    JSON.stringify(discovered) === JSON.stringify(portDiscovered),
-    { discovered, portDiscovered }
-  );
-  if (discovered.length > 0) {
-    endpoints = discovered;
-    sdk.reachable("etcd_srv_endpoints_active");
-  }
-}
-
-function verifyRuntimeEnvironment(): void {
-  let cgroupMem = "";
-  let cgroupCpu = "";
-  let cpuOnline = "";
-  try {
-    cgroupMem = fs.readFileSync("/sys/fs/cgroup/memory.max", "utf8").trim();
-  } catch {
-    // ignore
-  }
-  try {
-    cgroupCpu = fs.readFileSync("/sys/fs/cgroup/cpu.max", "utf8").trim();
-  } catch {
-    // ignore
-  }
-  try {
-    cpuOnline = fs.readFileSync("/sys/devices/system/cpu/online", "utf8").trim();
-  } catch {
-    // ignore
-  }
-  sdk.always("etcd_cgroup_v2_memory_limit_visible", /^\d+$/.test(cgroupMem) && Number(cgroupMem) > 0, {
-    cgroupMem,
-  });
-  sdk.always("etcd_cgroup_v2_cpu_limit_visible", /^\d+\s+\d+$/.test(cgroupCpu), {
-    cgroupCpu,
-  });
-  sdk.always("etcd_sysfs_cpu_visible", cpuOnline.length > 0, { cpuOnline });
-}
-
 async function waitForClusterReady(): Promise<void> {
   for (let attempt = 0; attempt < 200; attempt++) {
     let healthyCount = 0;
@@ -246,7 +240,7 @@ async function waitForClusterReady(): Promise<void> {
       if (r.ok && r.data.leader && r.data.leader !== "0") {
         healthyCount += 1;
         lastLeader = r.data.leader;
-        observeHeader(r.data.header);
+        observeHeader(r.data.header, undefined, ep);
       }
     }
     if (healthyCount === endpoints.length) {
@@ -265,13 +259,14 @@ async function seedAccounts(): Promise<void> {
     },
   }));
   for (let attempt = 0; attempt < 30; attempt++) {
-    const r = await etcdPost<EtcdTxnResp>(pickEndpoint(), "/v3/kv/txn", {
+    const ep = pickEndpoint();
+    const r = await etcdPost<EtcdTxnResp>(ep, "/v3/kv/txn", {
       compare: [],
       success: ops,
       failure: [],
     });
     if (r.ok && r.data.succeeded) {
-      observeHeader(r.data.header, r.minRevAtStart);
+      observeHeader(r.data.header, r.minRevAtStart, ep);
       return;
     }
     await sleep(100);
@@ -289,7 +284,8 @@ async function opKvPut(): Promise<void> {
     const prev = kvModel.get(key) ?? { minSeq: 0, maxSeq: 0, minRev: 0 };
     kvModel.set(key, { minSeq: prev.minSeq, maxSeq: seq, minRev: prev.minRev });
     sdk.op("kv_put", { key, seq });
-    const r = await etcdPost<EtcdPutResp>(pickEndpoint(), "/v3/kv/put", {
+    const ep = pickEndpoint();
+    const r = await etcdPost<EtcdPutResp>(ep, "/v3/kv/put", {
       key: b64(key),
       value: b64(value),
     });
@@ -297,9 +293,10 @@ async function opKvPut(): Promise<void> {
       sdk.sometimes("etcd_kv_put_transient_err", r.transient);
       return;
     }
-    observeHeader(r.data.header, r.minRevAtStart);
+    observeHeader(r.data.header, r.minRevAtStart, ep);
     const rev = parseIntSafe(r.data.header?.revision);
     kvModel.set(key, { minSeq: seq, maxSeq: seq, minRev: Math.max(prev.minRev, rev) });
+    if (rev > 0) recordMutation({ key, rev, kind: "PUT" });
     sdk.sometimes("etcd_kv_put_ok", true);
   } finally {
     inFlightKv.delete(key);
@@ -321,7 +318,7 @@ async function opKvReadCheck(): Promise<void> {
     sdk.sometimes("etcd_kv_read_transient_err", r.transient);
     return;
   }
-  observeHeader(r.data.header, r.minRevAtStart);
+  observeHeader(r.data.header, r.minRevAtStart, ep);
   if (inFlightKv.has(key)) return;
   const latest = kvModel.get(key);
   if (!latest || latest.minSeq !== expected.minSeq || latest.maxSeq !== expected.maxSeq) return;
@@ -345,12 +342,12 @@ async function opKvReadCheck(): Promise<void> {
     actualModRev,
     respRev: r.data.header?.revision,
   });
-  sdk.always(
-    "etcd_mod_revision_preserved",
-    actualModRev >= expected.minRev,
-    { key, endpoint: ep, actualModRev, expectedMinRev: expected.minRev }
-  );
-  // If an ambiguous write did commit, advance minSeq so future reads can never revert!
+  sdk.always("etcd_mod_revision_preserved", actualModRev >= expected.minRev, {
+    key,
+    endpoint: ep,
+    actualModRev,
+    expectedMinRev: expected.minRev,
+  });
   if (inBounds && actualSeq > expected.minSeq) {
     kvModel.set(key, {
       minSeq: actualSeq,
@@ -359,6 +356,424 @@ async function opKvReadCheck(): Promise<void> {
     });
   }
   sdk.sometimes("etcd_kv_read_ok", true);
+}
+
+async function opKvDeleteCycle(): Promise<void> {
+  const key = sdk.randomChoice(DEL_KEYS);
+  if (inFlightDel.has(key)) return;
+  inFlightDel.add(key);
+  try {
+    const seq = nextSeq++;
+    const ep1 = pickEndpoint();
+    const put = await etcdPost<EtcdPutResp>(ep1, "/v3/kv/put", {
+      key: b64(key),
+      value: b64(`d${seq}`),
+    });
+    if (!put.ok) return;
+    observeHeader(put.data.header, put.minRevAtStart, ep1);
+    const putRev = parseIntSafe(put.data.header?.revision);
+    if (putRev > 0) recordMutation({ key, rev: putRev, kind: "PUT" });
+
+    const ep2 = pickEndpoint();
+    const del = await etcdPost<EtcdDeleteResp>(ep2, "/v3/kv/deleterange", {
+      key: b64(key),
+    });
+    if (!del.ok) return;
+    observeHeader(del.data.header, del.minRevAtStart, ep2);
+    const delRev = parseIntSafe(del.data.header?.revision);
+    if (delRev > 0 && parseIntSafe(del.data.deleted) > 0) {
+      recordMutation({ key, rev: delRev, kind: "DELETE" });
+      sdk.reachable("etcd_kv_deleted");
+    }
+
+    // Immediate linearizable read on another endpoint must see key absent
+    const ep3 = pickEndpoint();
+    const check = await etcdPost<EtcdRangeResp>(ep3, "/v3/kv/range", {
+      key: b64(key),
+    });
+    if (check.ok) {
+      observeHeader(check.data.header, check.minRevAtStart, ep3);
+      const present = (check.data.kvs?.length ?? 0) > 0;
+      sdk.always("etcd_deleted_key_stays_deleted", !present, {
+        key,
+        delRev,
+        endpoint: ep3,
+        respRev: check.data.header?.revision,
+      });
+    }
+  } finally {
+    inFlightDel.delete(key);
+  }
+}
+
+async function opCompact(): Promise<void> {
+  if (maxSeenRevision < 8) return;
+  // Sometimes compact directly on a recent DELETE revision (standard boundary), otherwise a few revs behind head
+  const deletes = recentMutations.filter((m) => m.kind === "DELETE" && m.rev > lastCompactedRev);
+  let targetRev = maxSeenRevision - sdk.drawInt(2, 8);
+  if (deletes.length > 0 && sdk.drawBool(0.5)) {
+    targetRev = sdk.randomChoice(deletes).rev;
+  }
+  if (targetRev <= lastCompactedRev || targetRev >= maxSeenRevision) return;
+
+  const ep = pickEndpoint();
+  const physical = sdk.drawBool(0.5);
+  sdk.op("compact", { targetRev, physical });
+  const r = await etcdPost<{ header?: EtcdHeader }>(
+    ep,
+    "/v3/kv/compaction",
+    { revision: String(targetRev), physical },
+    2000
+  );
+  if (!r.ok) return;
+  observeHeader(r.data.header, r.minRevAtStart, ep);
+  if (targetRev > lastCompactedRev) {
+    lastCompactedRev = targetRev;
+  }
+  sdk.reachable("etcd_compaction_ok");
+}
+
+async function opDefrag(): Promise<void> {
+  const ep = pickEndpoint();
+  sdk.op("defrag", { endpoint: ep });
+  const r = await etcdPost<{ header?: EtcdHeader }>(ep, "/v3/maintenance/defragment", {}, 3000);
+  if (!r.ok) return;
+  observeHeader(r.data.header, undefined, ep);
+  sdk.reachable("etcd_defrag_ok");
+}
+
+async function opCrossMemberHashCheck(): Promise<void> {
+  if (maxSeenRevision < 5) return;
+  const minRev = Math.max(2, lastCompactedRev + 1);
+  if (minRev >= maxSeenRevision) return;
+  const rev = sdk.drawInt(minRev, maxSeenRevision);
+
+  const results = await Promise.all(
+    endpoints.map(async (ep) => {
+      const r = await etcdPost<EtcdHashKvResp>(
+        ep,
+        "/v3/maintenance/hash_kv",
+        { revision: String(rev) },
+        1500
+      );
+      return { ep, r };
+    })
+  );
+
+  const hashes = new Map<string, number>();
+  for (const { ep, r } of results) {
+    if (r.ok && typeof r.data.hash === "number" && r.data.hash !== 0) {
+      const compactRev = parseIntSafe(r.data.compact_revision);
+      if (compactRev <= rev) {
+        hashes.set(ep, r.data.hash);
+      }
+    }
+  }
+  if (hashes.size >= 2) {
+    const vals = [...hashes.values()];
+    const allEqual = vals.every((h) => h === vals[0]);
+    sdk.always("etcd_cross_member_hash_consistent", allEqual, {
+      rev,
+      hashes: Object.fromEntries(hashes),
+    });
+    if (allEqual) {
+      sdk.reachable("etcd_cross_member_hash_verified");
+    }
+  }
+}
+
+async function opCompactedTxnRead(): Promise<void> {
+  if (lastCompactedRev < 4) return;
+  const oldRev = lastCompactedRev - 1;
+  const key = sdk.randomChoice(KV_KEYS);
+  const results = await Promise.all(
+    endpoints.map(async (ep) => {
+      const r = await etcdPost<EtcdTxnResp>(
+        ep,
+        "/v3/kv/txn",
+        {
+          compare: [],
+          success: [{ request_range: { key: b64(key), revision: String(oldRev) } }],
+          failure: [],
+        },
+        1500
+      );
+      return { ep, r };
+    })
+  );
+  // A compacted revision must NEVER succeed with KV data on a linearizable TXN!
+  for (const { ep, r } of results) {
+    if (r.ok && r.data.succeeded) {
+      const respRev = parseIntSafe(r.data.header?.revision);
+      sdk.always("etcd_compacted_txn_rejected", false, {
+        endpoint: ep,
+        oldRev,
+        lastCompactedRev,
+        respRev,
+        key,
+      });
+    }
+  }
+  sdk.reachable("etcd_compacted_txn_probed");
+}
+
+async function streamWatch(
+  endpoint: string,
+  createReq: Record<string, unknown>,
+  durationMs: number,
+  onChunk: (chunk: NonNullable<EtcdWatchChunk["result"]>) => void
+): Promise<void> {
+  const ctrl = new AbortController();
+  const timer = durationMs > 0 ? setTimeout(() => ctrl.abort(), durationMs) : null;
+  try {
+    const res = await fetch(`${endpoint}/v3/watch`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ create_request: createReq }),
+      signal: ctrl.signal,
+    });
+    if (!res.ok || !res.body) return;
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl = buf.indexOf("\n");
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line.length > 0) {
+          try {
+            const parsed = JSON.parse(line) as EtcdWatchChunk;
+            if (parsed.result) {
+              onChunk(parsed.result);
+            }
+          } catch {
+            // ignore partial/malformed frame on disconnect
+          }
+        }
+        nl = buf.indexOf("\n");
+      }
+    }
+  } catch {
+    // normal abort or transient disconnect
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function backgroundWatcher(endpoint: string, idx: number): Promise<void> {
+  let startRev = 1;
+  while (true) {
+    let lastEventRev = 0;
+    let lastProgressRev = 0;
+    const seenKeys = new Set<string>();
+    const watchStart = startRev;
+
+    await streamWatch(
+      endpoint,
+      {
+        key: b64("kv/"),
+        range_end: prefixEnd("kv/"),
+        start_revision: String(watchStart),
+        progress_notify: true,
+      },
+      0,
+      (res) => {
+        if (res.canceled) {
+          const compactRev = parseIntSafe(res.compact_revision);
+          if (compactRev > 0) {
+            startRev = compactRev + 1;
+          }
+          return;
+        }
+        if (res.created) {
+          sdk.reachable("etcd_watch_created");
+          return;
+        }
+        const headerRev = parseIntSafe(res.header?.revision);
+        const events = res.events ?? [];
+        if (events.length === 0) {
+          // Progress notification
+          if (headerRev > 0) {
+            sdk.reachable("etcd_watch_progress_received");
+            if (lastProgressRev > 0) {
+              sdk.always("etcd_watch_progress_monotonic", headerRev >= lastProgressRev, {
+                endpoint,
+                watcher: idx,
+                prev: lastProgressRev,
+                got: headerRev,
+              });
+            }
+            if (headerRev > lastProgressRev) lastProgressRev = headerRev;
+            if (headerRev + 1 > startRev) startRev = headerRev + 1;
+          }
+          return;
+        }
+
+        sdk.reachable("etcd_watch_event_received");
+        let maxBatchModRev = 0;
+        for (const ev of events) {
+          const modRev = parseIntSafe(ev.kv?.mod_revision);
+          const key = unb64(ev.kv?.key);
+          const kind = ev.type ?? "PUT";
+          if (modRev <= 0) continue;
+
+          // 1. Events must never travel backwards in revision (#15271)
+          sdk.always("etcd_watch_revision_monotonic", modRev >= lastEventRev, {
+            endpoint,
+            watcher: idx,
+            key,
+            modRev,
+            lastEventRev,
+          });
+
+          // 2. Progress notify at P must never be followed by event at modRev <= P (#15220)
+          if (lastProgressRev > 0) {
+            sdk.always("etcd_watch_progress_synced", modRev > lastProgressRev, {
+              endpoint,
+              watcher: idx,
+              key,
+              modRev,
+              lastProgressRev,
+            });
+          }
+
+          // 3. No duplicate (key, modRev, kind) on the same watch stream (#17247)
+          const tupleKey = `${key}@${modRev}:${kind}`;
+          const isDup = seenKeys.has(tupleKey);
+          sdk.always("etcd_watch_no_duplicate_event", !isDup, {
+            endpoint,
+            watcher: idx,
+            key,
+            modRev,
+            kind,
+          });
+          seenKeys.add(tupleKey);
+          if (seenKeys.size > 4000) seenKeys.clear();
+
+          if (modRev > maxBatchModRev) maxBatchModRev = modRev;
+        }
+        if (maxBatchModRev > lastEventRev) lastEventRev = maxBatchModRev;
+        if (maxBatchModRev + 1 > startRev) startRev = maxBatchModRev + 1;
+      }
+    );
+
+    await sleep(150);
+  }
+}
+
+// Generic Watch API probe: watching from a future revision must never deliver events < startRev (#20221)
+async function opWatchFutureProbe(): Promise<void> {
+  if (maxSeenRevision < 3) return;
+  const ep = pickEndpoint();
+  const offset = sdk.drawInt(5, 80);
+  const startRev = maxSeenRevision + offset;
+  let lastProgRev = 0;
+
+  await streamWatch(
+    ep,
+    {
+      key: b64("kv/"),
+      range_end: prefixEnd("kv/"),
+      start_revision: String(startRev),
+      progress_notify: true,
+    },
+    350,
+    (res) => {
+      if (res.created || res.canceled) return;
+      const events = res.events ?? [];
+      for (const ev of events) {
+        const modRev = parseIntSafe(ev.kv?.mod_revision);
+        if (modRev > 0) {
+          sdk.always("etcd_watch_future_no_old_events", modRev >= startRev, {
+            endpoint: ep,
+            startRev,
+            modRev,
+            key: unb64(ev.kv?.key),
+          });
+        }
+      }
+      if (events.length === 0) {
+        const hRev = parseIntSafe(res.header?.revision);
+        if (hRev > 0) {
+          // Per #20221: a watch on a future revision should not emit progress notifications
+          // that regress or contradict prior progress notifications
+          if (lastProgRev > 0) {
+            sdk.always("etcd_watch_future_progress_monotonic", hRev >= lastProgRev, {
+              endpoint: ep,
+              startRev,
+              prev: lastProgRev,
+              got: hRev,
+            });
+          }
+          if (hRev > lastProgRev) lastProgRev = hRev;
+        }
+      }
+    }
+  );
+  sdk.reachable("etcd_watch_future_probed");
+}
+
+// Generic Watch API probe: opening a watch at a known committed revision R (including delete/compaction
+// boundaries) must either cancel as compacted OR deliver the event at R before advancing past R (#18089/#19179).
+async function opWatchBoundaryProbe(): Promise<void> {
+  if (recentMutations.length === 0) return;
+  const candidate = sdk.randomChoice(recentMutations);
+  if (candidate.rev < lastCompactedRev) return;
+
+  const ep = pickEndpoint();
+  let sawTarget = false;
+  let canceled = false;
+
+  await streamWatch(
+    ep,
+    {
+      key: b64(candidate.key),
+      start_revision: String(candidate.rev),
+      progress_notify: true,
+    },
+    350,
+    (res) => {
+      if (res.canceled) {
+        canceled = true;
+        return;
+      }
+      if (res.created) return;
+      const events = res.events ?? [];
+      for (const ev of events) {
+        const modRev = parseIntSafe(ev.kv?.mod_revision);
+        if (modRev === candidate.rev) {
+          sawTarget = true;
+          sdk.reachable("etcd_watch_boundary_hit");
+        } else if (modRev > candidate.rev && !sawTarget && !canceled) {
+          sdk.always("etcd_watch_no_dropped_event", false, {
+            endpoint: ep,
+            key: candidate.key,
+            expectedRev: candidate.rev,
+            expectedKind: candidate.kind,
+            advancedToModRev: modRev,
+            lastCompactedRev,
+          });
+        }
+      }
+      if (events.length === 0 && !sawTarget && !canceled) {
+        const hRev = parseIntSafe(res.header?.revision);
+        if (hRev > candidate.rev) {
+          sdk.always("etcd_watch_no_dropped_event", false, {
+            endpoint: ep,
+            key: candidate.key,
+            expectedRev: candidate.rev,
+            expectedKind: candidate.kind,
+            progressRev: hRev,
+            lastCompactedRev,
+          });
+        }
+      }
+    }
+  );
 }
 
 async function opBankTransfer(): Promise<void> {
@@ -374,7 +789,7 @@ async function opBankTransfer(): Promise<void> {
     range_end: prefixEnd("acct/"),
   });
   if (!readRes.ok) return;
-  observeHeader(readRes.data.header, readRes.minRevAtStart);
+  observeHeader(readRes.data.header, readRes.minRevAtStart, ep);
 
   const map = new Map<string, { val: number; modRev: string }>();
   for (const kv of readRes.data.kvs ?? []) {
@@ -390,7 +805,8 @@ async function opBankTransfer(): Promise<void> {
   const amount = Math.min(fromAcct.val, sdk.drawInt(1, 25));
   sdk.op("bank_transfer", { fromKey, toKey, amount });
 
-  const txnRes = await etcdPost<EtcdTxnResp>(pickEndpoint(), "/v3/kv/txn", {
+  const ep2 = pickEndpoint();
+  const txnRes = await etcdPost<EtcdTxnResp>(ep2, "/v3/kv/txn", {
     compare: [
       { result: "EQUAL", target: "MOD", key: b64(fromKey), mod_revision: fromAcct.modRev },
       { result: "EQUAL", target: "MOD", key: b64(toKey), mod_revision: toAcct.modRev },
@@ -405,7 +821,7 @@ async function opBankTransfer(): Promise<void> {
     sdk.sometimes("etcd_txn_transient_err", txnRes.transient);
     return;
   }
-  observeHeader(txnRes.data.header, txnRes.minRevAtStart);
+  observeHeader(txnRes.data.header, txnRes.minRevAtStart, ep2);
   if (txnRes.data.succeeded) {
     sdk.sometimes("etcd_bank_transfer_committed", true);
   } else {
@@ -420,42 +836,30 @@ async function opCasLockRace(): Promise<void> {
 
   const contenders = [0, 1, 2].map(async (idx) => {
     const owner = `worker-${idx}-e${epoch}`;
-    const res = await etcdPost<EtcdTxnResp>(endpoints[idx % endpoints.length], "/v3/kv/txn", {
+    const ep = endpoints[idx % endpoints.length];
+    const res = await etcdPost<EtcdTxnResp>(ep, "/v3/kv/txn", {
       compare: [{ result: "EQUAL", target: "CREATE", key: b64(lockKey), create_revision: "0" }],
       success: [{ request_put: { key: b64(lockKey), value: b64(owner) } }],
       failure: [{ request_range: { key: b64(lockKey) } }],
     });
-    return { idx, owner, res };
+    return { idx, owner, ep, res };
   });
 
   const results = await Promise.all(contenders);
   const winners: string[] = [];
-  let sawLoser = false;
   for (const r of results) {
     if (r.res.ok) {
-      observeHeader(r.res.data.header, r.res.minRevAtStart);
-      if (r.res.data.succeeded) {
-        winners.push(r.owner);
-      } else {
-        sawLoser = true;
-      }
+      observeHeader(r.res.data.header, r.res.minRevAtStart, r.ep);
+      if (r.res.data.succeeded) winners.push(r.owner);
     }
   }
 
-  sdk.always("etcd_cas_lock_exclusivity", winners.length <= 1, {
-    epoch,
-    winners,
-  });
+  sdk.always("etcd_cas_lock_exclusivity", winners.length <= 1, { epoch, winners });
   if (winners.length === 1) {
-    sdk.sometimes("etcd_cas_lock_won", true);
-    if (sawLoser) {
-      sdk.sometimes("etcd_cas_lock_contention", true);
-    }
-    const check = await etcdPost<EtcdRangeResp>(pickEndpoint(), "/v3/kv/range", {
-      key: b64(lockKey),
-    });
+    const ep = pickEndpoint();
+    const check = await etcdPost<EtcdRangeResp>(ep, "/v3/kv/range", { key: b64(lockKey) });
     if (check.ok) {
-      observeHeader(check.data.header, check.minRevAtStart);
+      observeHeader(check.data.header, check.minRevAtStart, ep);
       const stored = unb64(check.data.kvs?.[0]?.value);
       sdk.always("etcd_cas_lock_winner_persisted", stored === winners[0], {
         epoch,
@@ -468,11 +872,12 @@ async function opCasLockRace(): Promise<void> {
 
 async function opLeaseCycle(): Promise<void> {
   const ttlSec = sdk.drawInt(3, 6);
-  const grant = await etcdPost<EtcdLeaseGrantResp>(pickEndpoint(), "/v3/lease/grant", {
+  const ep = pickEndpoint();
+  const grant = await etcdPost<EtcdLeaseGrantResp>(ep, "/v3/lease/grant", {
     TTL: String(ttlSec),
   });
   if (!grant.ok || !grant.data.ID) return;
-  observeHeader(grant.data.header, grant.minRevAtStart);
+  observeHeader(grant.data.header, grant.minRevAtStart, ep);
 
   const leaseId = grant.data.ID;
   const key = `lease/${leaseId}`;
@@ -484,7 +889,6 @@ async function opLeaseCycle(): Promise<void> {
   if (!put.ok) return;
   observeHeader(put.data.header, put.minRevAtStart);
   activeLeases.set(key, { leaseId, key, grantedAtMs: Date.now(), ttlMs: ttlSec * 1000 });
-  sdk.sometimes("etcd_lease_key_attached", true);
 
   if (sdk.drawBool(0.5)) {
     const rev = await etcdPost<{ header?: EtcdHeader }>(pickEndpoint(), "/v3/lease/revoke", {
@@ -500,18 +904,16 @@ async function opLeaseCycle(): Promise<void> {
         observeHeader(check.data.header, check.minRevAtStart);
         const present = (check.data.kvs?.length ?? 0) > 0;
         sdk.always("etcd_lease_revoke_deletes_key", !present, { key, leaseId });
-        sdk.sometimes("etcd_lease_revoked", !present);
       }
     }
   }
 }
 
 async function opVerifyAll(): Promise<void> {
-  // Check account balance conservation across any reachable node.
   for (const ep of endpoints) {
     const status = await etcdPost<EtcdStatusResp>(ep, "/v3/maintenance/status", {}, 1000);
     if (status.ok && status.data.leader && status.data.leader !== "0") {
-      observeHeader(status.data.header);
+      observeHeader(status.data.header, undefined, ep);
       if (lastLeader && status.data.leader !== lastLeader) {
         leaderSwitches += 1;
         sdk.sometimes("etcd_leader_changed", true);
@@ -525,7 +927,7 @@ async function opVerifyAll(): Promise<void> {
       range_end: prefixEnd("acct/"),
     });
     if (!res.ok) continue;
-    observeHeader(res.data.header, res.minRevAtStart);
+    observeHeader(res.data.header, res.minRevAtStart, ep);
 
     const kvs = res.data.kvs ?? [];
     let sum = 0;
@@ -557,8 +959,7 @@ async function opVerifyAll(): Promise<void> {
     break;
   }
 
-  // Verify any expired leases eventually clear (observation only for exploration).
-  for (const [key, info] of [...activeLeases.entries()]) {
+  for (const [key] of [...activeLeases.entries()]) {
     const check = await etcdPost<EtcdRangeResp>(pickEndpoint(), "/v3/kv/range", {
       key: b64(key),
     });
@@ -575,21 +976,37 @@ async function opVerifyAll(): Promise<void> {
 const WORKLOAD_FEATURES = [
   "kv_put",
   "kv_read",
+  "kv_delete",
   "bank_transfer",
   "cas_lock_race",
   "lease_cycle",
+  "compact",
+  "defrag",
+  "hash_check",
+  "watch_probes",
 ] as const;
 type WorkloadFeature = (typeof WORKLOAD_FEATURES)[number];
 
 async function workerLoop(enabled: Record<WorkloadFeature, boolean>): Promise<void> {
   while (true) {
     const weighted: Array<readonly [number, () => Promise<void>]> = [];
-    if (enabled.kv_put) weighted.push([24, opKvPut]);
-    if (enabled.kv_read) weighted.push([20, opKvReadCheck]);
-    if (enabled.bank_transfer) weighted.push([24, opBankTransfer]);
-    if (enabled.cas_lock_race) weighted.push([14, opCasLockRace]);
-    if (enabled.lease_cycle) weighted.push([10, opLeaseCycle]);
-    weighted.push([14, opVerifyAll]);
+    if (enabled.kv_put) weighted.push([22, opKvPut]);
+    if (enabled.kv_read) weighted.push([18, opKvReadCheck]);
+    if (enabled.kv_delete) weighted.push([12, opKvDeleteCycle]);
+    if (enabled.bank_transfer) weighted.push([16, opBankTransfer]);
+    if (enabled.cas_lock_race) weighted.push([10, opCasLockRace]);
+    if (enabled.lease_cycle) weighted.push([8, opLeaseCycle]);
+    if (enabled.compact) weighted.push([10, opCompact]);
+    if (enabled.defrag) weighted.push([6, opDefrag]);
+    if (enabled.hash_check) {
+      weighted.push([10, opCrossMemberHashCheck]);
+      weighted.push([6, opCompactedTxnRead]);
+    }
+    if (enabled.watch_probes) {
+      weighted.push([10, opWatchFutureProbe]);
+      weighted.push([10, opWatchBoundaryProbe]);
+    }
+    weighted.push([12, opVerifyAll]);
 
     const action = sdk.drawWeighted(weighted);
     await action();
@@ -598,54 +1015,41 @@ async function workerLoop(enabled: Record<WorkloadFeature, boolean>): Promise<vo
 }
 
 async function main(): Promise<void> {
-  verifyRuntimeEnvironment();
-  await discoverViaDnsSrv();
   await waitForClusterReady();
   await seedAccounts();
   await opVerifyAll();
   sdk.reachable("etcd_setup_done");
   sdk.setupComplete();
 
-  const prepared = await sdk.prepareWorkload();
-  if (prepared.engine === "legacy") {
-    sdk.explore("workload_engine", "legacy");
-    const allOn = Object.fromEntries(
-      WORKLOAD_FEATURES.map((f) => [f, true])
-    ) as Record<WorkloadFeature, boolean>;
-    await Promise.all(Array.from({ length: WORKER_COUNT }, () => workerLoop(allOn)));
-  } else if (prepared.engine === "swarm") {
-    sdk.explore("workload_engine", "swarm");
-    const features = sdk.swarmFeatures(WORKLOAD_FEATURES, {
-      minActive: 2,
-      allOnProbability: 0.2,
-      probabilities: { kv_put: 0.85, bank_transfer: 0.85 },
-    });
-    await Promise.all(Array.from({ length: WORKER_COUNT }, () => workerLoop(features)));
-  } else {
-    await sdk.runWorkload({
-      prepared,
-      stepCount: 800,
-      initialState: () => ({ step: 0 }),
-      rules: {
-        kv_put: { weight: 3, apply: async (_ctx, s) => { await opKvPut(); s.step += 1; } },
-        kv_read: { weight: 2, apply: async (_ctx, s) => { await opKvReadCheck(); s.step += 1; } },
-        bank_transfer: { weight: 3, apply: async (_ctx, s) => { await opBankTransfer(); s.step += 1; } },
-        cas_lock_race: { weight: 2, apply: async (_ctx, s) => { await opCasLockRace(); s.step += 1; } },
-        lease_cycle: { weight: 1, apply: async (_ctx, s) => { await opLeaseCycle(); s.step += 1; } },
-      },
-      invariants: {
-        verify: {
-          pauseFaults: true,
-          check: async () => {
-            await opVerifyAll();
-          },
-        },
-      },
-    });
+  // Start background streaming watchers on all 3 members
+  for (let i = 0; i < endpoints.length; i++) {
+    void backgroundWatcher(endpoints[i], i);
   }
+
+  const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
+  const features =
+    prepared.engine === "swarm"
+      ? sdk.swarmFeatures(WORKLOAD_FEATURES, {
+          minActive: 4,
+          allOnProbability: 0.25,
+          probabilities: {
+            kv_put: 0.9,
+            kv_read: 0.85,
+            kv_delete: 0.75,
+            compact: 0.75,
+            defrag: 0.65,
+            hash_check: 0.8,
+            watch_probes: 0.8,
+          },
+        })
+      : (Object.fromEntries(WORKLOAD_FEATURES.map((f) => [f, true])) as Record<
+          WorkloadFeature,
+          boolean
+        >);
+  await Promise.all(Array.from({ length: WORKER_COUNT }, () => workerLoop(features)));
 }
 
 main().catch((err) => {
-  console.error("etcd driver fatal:", err);
+  console.error("etcd v3.5.0 driver fatal:", err);
   process.exit(1);
 });

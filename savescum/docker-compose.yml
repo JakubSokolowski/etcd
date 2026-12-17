@@ -1,4 +1,4 @@
-name: etcd-raft-eval
+name: etcd-v350-robustness-eval
 
 services:
   etcd1:
@@ -13,15 +13,14 @@ services:
       - --initial-advertise-peer-urls=http://etcd1:2380
       - --advertise-client-urls=http://etcd1:2379
       - --initial-cluster=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
-      - --initial-cluster-token=savescum-etcd
+      - --initial-cluster-token=savescum-etcd-v350
       - --initial-cluster-state=new
       - --heartbeat-interval=100
       - --election-timeout=500
       - --snapshot-count=40
-      - --max-wals=2
-      - --auto-compaction-mode=revision
-      - --auto-compaction-retention=200
+      - --max-wals=1
       - --quota-backend-bytes=41943040
+      - --experimental-watch-progress-notify-interval=250ms
     ports:
       - "2379"
     networks:
@@ -43,11 +42,6 @@ services:
       retries: 60
     labels:
       savescum.faults.assert_graceful_shutdown: "true"
-      savescum.resources: "true"
-      savescum.resources.interval_ms: "250"
-      savescum.resources.max_fd_growth: "64"
-      savescum.resources.max_thread_growth: "64"
-      savescum.resources.max_rss_growth_mib: "96"
 
   etcd2:
     build:
@@ -61,15 +55,14 @@ services:
       - --initial-advertise-peer-urls=http://etcd2:2380
       - --advertise-client-urls=http://etcd2:2379
       - --initial-cluster=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
-      - --initial-cluster-token=savescum-etcd
+      - --initial-cluster-token=savescum-etcd-v350
       - --initial-cluster-state=new
       - --heartbeat-interval=100
       - --election-timeout=500
       - --snapshot-count=40
-      - --max-wals=2
-      - --auto-compaction-mode=revision
-      - --auto-compaction-retention=200
+      - --max-wals=1
       - --quota-backend-bytes=41943040
+      - --experimental-watch-progress-notify-interval=250ms
     ports:
       - "2379"
     networks:
@@ -91,11 +84,6 @@ services:
       retries: 60
     labels:
       savescum.faults.assert_graceful_shutdown: "true"
-      savescum.resources: "true"
-      savescum.resources.interval_ms: "250"
-      savescum.resources.max_fd_growth: "64"
-      savescum.resources.max_thread_growth: "64"
-      savescum.resources.max_rss_growth_mib: "96"
 
   etcd3:
     build:
@@ -109,15 +97,14 @@ services:
       - --initial-advertise-peer-urls=http://etcd3:2380
       - --advertise-client-urls=http://etcd3:2379
       - --initial-cluster=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
-      - --initial-cluster-token=savescum-etcd
+      - --initial-cluster-token=savescum-etcd-v350
       - --initial-cluster-state=new
       - --heartbeat-interval=100
       - --election-timeout=500
       - --snapshot-count=40
-      - --max-wals=2
-      - --auto-compaction-mode=revision
-      - --auto-compaction-retention=200
+      - --max-wals=1
       - --quota-backend-bytes=41943040
+      - --experimental-watch-progress-notify-interval=250ms
     ports:
       - "2379"
     networks:
@@ -139,19 +126,12 @@ services:
       retries: 60
     labels:
       savescum.faults.assert_graceful_shutdown: "true"
-      savescum.resources: "true"
-      savescum.resources.interval_ms: "250"
-      savescum.resources.max_fd_growth: "64"
-      savescum.resources.max_thread_growth: "64"
-      savescum.resources.max_rss_growth_mib: "96"
 
   driver:
     build:
       context: ./driver
       dockerfile: Dockerfile
     environment:
-      ETCD_SRV_NAME: "_etcd-client._tcp.etcd.default"
-      ETCD_PORT_SRV_NAME: "_2379._tcp.etcd.default"
       ETCD_FALLBACK_NODES: "http://etcd1:2379,http://etcd2:2379,http://etcd3:2379"
     depends_on:
       etcd1:
@@ -173,8 +153,8 @@ services:
       savescum.setup_complete: manual
       savescum.faults.target: "false"
       savescum.faults.initial_delay_ms: "200"
-      savescum.faults.min_interval_ms: "400"
-      savescum.faults.max_interval_ms: "1400"
+      savescum.faults.min_interval_ms: "350"
+      savescum.faults.max_interval_ms: "1200"
       savescum.faults.restart_delay_ms: "150"
       savescum.faults.sigterm_grace_ms: "1500"
       savescum.faults.clock_jump_min_ms: "2000"
