@@ -1,4 +1,10 @@
+import * as grpc from "@grpc/grpc-js";
+import * as protoLoader from "@grpc/proto-loader";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import * as sdk from "./savescum.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const FALLBACK_NODES = (
   process.env.ETCD_FALLBACK_NODES ?? "http://etcd1:2379,http://etcd2:2379,http://etcd3:2379"
@@ -12,8 +18,19 @@ const INITIAL_BALANCE = 100;
 const TOTAL_BALANCE = NUM_ACCOUNTS * INITIAL_BALANCE;
 const KV_KEYS = ["kv/alpha", "kv/beta", "kv/gamma", "kv/delta", "kv/epsilon"];
 const DEL_KEYS = ["del/k0", "del/k1", "del/k2", "del/k3"];
+const BURST_KEYS = [
+  "burst/k0",
+  "burst/k1",
+  "burst/k2",
+  "burst/k3",
+  "burst/k4",
+  "burst/k5",
+  "burst/k6",
+  "burst/k7",
+];
+const STARVE_KEY = "starve/seq";
 const LOCK_KEY = "lock/singleton";
-const WORKER_COUNT = 3;
+const WORKER_COUNT = 6;
 
 interface EtcdHeader {
   cluster_id?: string;
@@ -68,28 +85,67 @@ interface EtcdStatusResp {
   dbSize?: string;
 }
 
-interface EtcdHashKvResp {
+interface GrpcHashKvResp {
   header?: EtcdHeader;
   hash?: number;
   compact_revision?: string;
 }
 
-interface EtcdWatchEvent {
-  type?: string; // "PUT" (or omitted = PUT) | "DELETE"
-  kv?: EtcdKv;
+interface GrpcKv {
+  key?: Buffer;
+  create_revision?: string;
+  mod_revision?: string;
+  version?: string;
+  value?: Buffer;
+  lease?: string;
 }
 
-interface EtcdWatchChunk {
-  result?: {
-    header?: EtcdHeader;
-    watch_id?: string;
-    created?: boolean;
-    canceled?: boolean;
-    compact_revision?: string;
-    events?: EtcdWatchEvent[];
-  };
-  error?: { message?: string; code?: number };
+interface GrpcWatchEvent {
+  type?: string | number;
+  kv?: GrpcKv;
 }
+
+interface GrpcWatchResp {
+  header?: EtcdHeader;
+  watch_id?: string;
+  created?: boolean;
+  canceled?: boolean;
+  compact_revision?: string;
+  cancel_reason?: string;
+  fragment?: boolean;
+  events?: GrpcWatchEvent[];
+}
+
+interface GrpcWatchClient {
+  Watch(): grpc.ClientDuplexStream<Record<string, unknown>, GrpcWatchResp>;
+}
+
+interface GrpcMaintenanceClient {
+  HashKV(
+    req: { revision: string },
+    options: grpc.CallOptions,
+    cb: (err: grpc.ServiceError | null, resp?: GrpcHashKvResp) => void
+  ): void;
+}
+
+const packageDef = protoLoader.loadSync(path.join(__dirname, "etcd.proto"), {
+  includeDirs: [__dirname],
+  keepCase: true,
+  longs: String,
+  enums: String,
+  defaults: false,
+  oneofs: true,
+});
+const grpcObj = grpc.loadPackageDefinition(packageDef) as unknown as {
+  etcdserverpb: {
+    Watch: new (addr: string, creds: grpc.ChannelCredentials, opts?: Record<string, unknown>) => GrpcWatchClient;
+    Maintenance: new (
+      addr: string,
+      creds: grpc.ChannelCredentials,
+      opts?: Record<string, unknown>
+    ) => GrpcMaintenanceClient;
+  };
+};
 
 function b64(s: string): string {
   return Buffer.from(s, "utf8").toString("base64");
@@ -100,28 +156,58 @@ function unb64(s?: string): string {
   return Buffer.from(s, "base64").toString("utf8");
 }
 
-function prefixEnd(prefix: string): string {
+function prefixEndBuf(prefix: string): Buffer {
   const buf = Buffer.from(prefix, "utf8");
   for (let i = buf.length - 1; i >= 0; i--) {
     if (buf[i] < 0xff) {
       buf[i] += 1;
-      return buf.subarray(0, i + 1).toString("base64");
+      return buf.subarray(0, i + 1);
     }
   }
-  return Buffer.from([0]).toString("base64");
+  return Buffer.from([0]);
+}
+
+function prefixEnd(prefix: string): string {
+  return prefixEndBuf(prefix).toString("base64");
+}
+
+function grpcTarget(endpoint: string): string {
+  return endpoint.replace(/^https?:\/\//, "");
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function parseIntSafe(s?: string): number {
-  if (!s) return 0;
+function parseIntSafe(s?: string | number): number {
+  if (s === undefined || s === null || s === "") return 0;
   const n = Number(s);
   return Number.isFinite(n) ? n : 0;
 }
 
+function bufToStr(b?: Buffer | Uint8Array | string): string {
+  if (!b) return "";
+  if (typeof b === "string") return b;
+  return Buffer.from(b).toString("utf8");
+}
+
 const endpoints: string[] = [...FALLBACK_NODES];
+const grpcOpts = {
+  "grpc.keepalive_time_ms": 5000,
+  "grpc.keepalive_timeout_ms": 2000,
+  "grpc.enable_retries": 0,
+};
+const watchClients = new Map<string, GrpcWatchClient>();
+const maintClients = new Map<string, GrpcMaintenanceClient>();
+for (const ep of endpoints) {
+  const target = grpcTarget(ep);
+  watchClients.set(ep, new grpcObj.etcdserverpb.Watch(target, grpc.credentials.createInsecure(), grpcOpts));
+  maintClients.set(
+    ep,
+    new grpcObj.etcdserverpb.Maintenance(target, grpc.credentials.createInsecure(), grpcOpts)
+  );
+}
+
 let maxSeenRevision = 0;
 let maxSeenTerm = 0;
 let lastCompactedRev = 0;
@@ -129,11 +215,35 @@ let lastLeader = "";
 let leaderSwitches = 0;
 let nextSeq = 1;
 let nextLockEpoch = 1;
+let nextStarveSeq = 1;
 
-// Model for KV keys written exclusively via opKvPut (serialized per key by inFlightKv).
-const kvModel = new Map<string, { minSeq: number; maxSeq: number; minRev: number }>();
+// CAS-backed exact model for KV keys written exclusively via opKvPut (serialized per key by inFlightKv).
+// Because every write is a CAS Txn comparing CREATE==0 or MOD==confirmedModRev, at most one
+// uncertain/timed-out CAS in pendingSeqs can ever commit, and once mod_revision moves past
+// confirmedModRev, all older in-flight CASes are permanently invalidated (zero false positives).
+interface KvModelEntry {
+  confirmedSeq: number;
+  confirmedModRev: number;
+  pendingSeqs: Set<number>;
+  epoch: number;
+}
+const kvModel = new Map<string, KvModelEntry>();
 const inFlightKv = new Set<string>();
 const inFlightDel = new Set<string>();
+let inFlightStarve = false;
+
+// Strictly ascending list of confirmed PUT revisions on STARVE_KEY for starved-watcher reliability checks.
+const starveCommittedRevs: number[] = [];
+let maxStarveCommittedRev = 0;
+function recordStarveRev(rev: number): void {
+  if (rev > maxStarveCommittedRev) {
+    maxStarveCommittedRev = rev;
+    starveCommittedRevs.push(rev);
+    if (starveCommittedRevs.length > 400) {
+      starveCommittedRevs.shift();
+    }
+  }
+}
 
 // Track committed mutations (both PUT and DELETE) for compaction & watch-boundary verification
 interface CommittedMutation {
@@ -144,7 +254,7 @@ interface CommittedMutation {
 const recentMutations: CommittedMutation[] = [];
 function recordMutation(m: CommittedMutation): void {
   recentMutations.push(m);
-  if (recentMutations.length > 200) {
+  if (recentMutations.length > 250) {
     recentMutations.shift();
   }
 }
@@ -176,7 +286,7 @@ function observeHeader(header?: EtcdHeader, minRevAtStart?: number, endpoint?: s
 
 async function etcdPost<T>(
   endpoint: string,
-  path: string,
+  pathStr: string,
   body: Record<string, unknown>,
   timeoutMs = 1500
 ): Promise<
@@ -187,7 +297,7 @@ async function etcdPost<T>(
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(`${endpoint}${path}`, {
+    const res = await fetch(`${endpoint}${pathStr}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
@@ -226,6 +336,28 @@ async function etcdPost<T>(
   } finally {
     clearTimeout(timer);
   }
+}
+
+function grpcHashKv(
+  endpoint: string,
+  rev: number,
+  timeoutMs = 1500
+): Promise<{ ok: true; data: GrpcHashKvResp } | { ok: false; error: string }> {
+  const client = maintClients.get(endpoint);
+  if (!client) return Promise.resolve({ ok: false, error: "no maint client" });
+  return new Promise((resolve) => {
+    client.HashKV(
+      { revision: String(rev) },
+      { deadline: new Date(Date.now() + timeoutMs) },
+      (err, resp) => {
+        if (err || !resp) {
+          resolve({ ok: false, error: err?.message ?? "empty HashKV response" });
+          return;
+        }
+        resolve({ ok: true, data: resp });
+      }
+    );
+  });
 }
 
 function pickEndpoint(): string {
@@ -279,25 +411,88 @@ async function opKvPut(): Promise<void> {
   if (inFlightKv.has(key)) return;
   inFlightKv.add(key);
   try {
+    let state = kvModel.get(key);
+    if (!state) {
+      state = { confirmedSeq: 0, confirmedModRev: 0, pendingSeqs: new Set(), epoch: 0 };
+      kvModel.set(key, state);
+    }
+    state.epoch += 1;
+
     const seq = nextSeq++;
     const value = `v${seq}`;
-    const prev = kvModel.get(key) ?? { minSeq: 0, maxSeq: 0, minRev: 0 };
-    kvModel.set(key, { minSeq: prev.minSeq, maxSeq: seq, minRev: prev.minRev });
-    sdk.op("kv_put", { key, seq });
+    const compare =
+      state.confirmedModRev === 0
+        ? [{ result: "EQUAL", target: "CREATE", key: b64(key), create_revision: "0" }]
+        : [
+            {
+              result: "EQUAL",
+              target: "MOD",
+              key: b64(key),
+              mod_revision: String(state.confirmedModRev),
+            },
+          ];
+
+    sdk.op("kv_put", { key, seq, expectedModRev: state.confirmedModRev });
     const ep = pickEndpoint();
-    const r = await etcdPost<EtcdPutResp>(ep, "/v3/kv/put", {
-      key: b64(key),
-      value: b64(value),
+    const r = await etcdPost<EtcdTxnResp>(ep, "/v3/kv/txn", {
+      compare,
+      success: [{ request_put: { key: b64(key), value: b64(value) } }],
+      failure: [{ request_range: { key: b64(key) } }],
     });
     if (!r.ok) {
+      // Outcome uncertain: this CAS may still commit if mod_revision has not moved yet.
+      state.pendingSeqs.add(seq);
+      state.epoch += 1;
       sdk.sometimes("etcd_kv_put_transient_err", r.transient);
       return;
     }
     observeHeader(r.data.header, r.minRevAtStart, ep);
     const rev = parseIntSafe(r.data.header?.revision);
-    kvModel.set(key, { minSeq: seq, maxSeq: seq, minRev: Math.max(prev.minRev, rev) });
-    if (rev > 0) recordMutation({ key, rev, kind: "PUT" });
-    sdk.sometimes("etcd_kv_put_ok", true);
+
+    if (r.data.succeeded) {
+      sdk.always("etcd_cas_put_advances_mod_rev", rev > state.confirmedModRev, {
+        key,
+        endpoint: ep,
+        prevModRev: state.confirmedModRev,
+        newRev: rev,
+      });
+      state.confirmedSeq = seq;
+      state.confirmedModRev = rev;
+      state.pendingSeqs.clear();
+      state.epoch += 1;
+      if (rev > 0) recordMutation({ key, rev, kind: "PUT" });
+      sdk.sometimes("etcd_kv_put_ok", true);
+    } else {
+      // Compare failed: only valid if one of our uncertain pendingSeqs won the compare!
+      const kv = r.data.responses?.[0]?.response_range?.kvs?.[0];
+      const actualVal = unb64(kv?.value);
+      const actualSeq = actualVal.startsWith("v") ? Number(actualVal.slice(1)) : -1;
+      const actualModRev = parseIntSafe(kv?.mod_revision);
+      const validFailure =
+        kv !== undefined &&
+        Number.isInteger(actualSeq) &&
+        state.pendingSeqs.has(actualSeq) &&
+        actualModRev > state.confirmedModRev;
+      sdk.always("etcd_no_lost_writes", validFailure, {
+        phase: "cas_put_failure",
+        key,
+        endpoint: ep,
+        confirmedSeq: state.confirmedSeq,
+        confirmedModRev: state.confirmedModRev,
+        pendingSeqs: [...state.pendingSeqs],
+        actual: kv ? actualVal : null,
+        actualModRev,
+        respRev: r.data.header?.revision,
+      });
+      if (validFailure) {
+        state.confirmedSeq = actualSeq;
+        state.confirmedModRev = actualModRev;
+        state.pendingSeqs.clear();
+        state.epoch += 1;
+        recordMutation({ key, rev: actualModRev, kind: "PUT" });
+        sdk.sometimes("etcd_kv_put_cas_resolved", true);
+      }
+    }
   } finally {
     inFlightKv.delete(key);
   }
@@ -307,8 +502,13 @@ async function opKvReadCheck(): Promise<void> {
   if (kvModel.size === 0) return;
   const key = sdk.randomChoice([...kvModel.keys()]);
   if (inFlightKv.has(key)) return;
-  const expected = kvModel.get(key);
-  if (!expected || expected.minSeq === 0) return;
+  const state = kvModel.get(key);
+  if (!state || (state.confirmedSeq === 0 && state.pendingSeqs.size === 0)) return;
+
+  const snapEpoch = state.epoch;
+  const snapSeq = state.confirmedSeq;
+  const snapModRev = state.confirmedModRev;
+  const snapPending = new Set(state.pendingSeqs);
 
   const ep = pickEndpoint();
   const r = await etcdPost<EtcdRangeResp>(ep, "/v3/kv/range", {
@@ -320,42 +520,104 @@ async function opKvReadCheck(): Promise<void> {
   }
   observeHeader(r.data.header, r.minRevAtStart, ep);
   if (inFlightKv.has(key)) return;
-  const latest = kvModel.get(key);
-  if (!latest || latest.minSeq !== expected.minSeq || latest.maxSeq !== expected.maxSeq) return;
+  const current = kvModel.get(key);
+  if (!current || current.epoch !== snapEpoch) return;
 
   const kv = r.data.kvs?.[0];
   const actualVal = unb64(kv?.value);
   const actualSeq = actualVal.startsWith("v") ? Number(actualVal.slice(1)) : -1;
   const actualModRev = parseIntSafe(kv?.mod_revision);
-  const inBounds =
+
+  const matchesConfirmed =
+    snapSeq === 0
+      ? kv === undefined
+      : kv !== undefined && actualSeq === snapSeq && actualModRev === snapModRev;
+  const matchesPending =
     kv !== undefined &&
     Number.isInteger(actualSeq) &&
-    actualSeq >= expected.minSeq &&
-    actualSeq <= expected.maxSeq;
-  sdk.always("etcd_no_lost_writes", inBounds, {
+    snapPending.has(actualSeq) &&
+    actualModRev > snapModRev;
+
+  sdk.always("etcd_no_lost_writes", matchesConfirmed || matchesPending, {
+    phase: "read_check",
     key,
     endpoint: ep,
-    minSeq: expected.minSeq,
-    maxSeq: expected.maxSeq,
+    confirmedSeq: snapSeq,
+    confirmedModRev: snapModRev,
+    pendingSeqs: [...snapPending],
     actual: kv ? actualVal : null,
-    expectedMinRev: expected.minRev,
     actualModRev,
     respRev: r.data.header?.revision,
   });
-  sdk.always("etcd_mod_revision_preserved", actualModRev >= expected.minRev, {
-    key,
-    endpoint: ep,
-    actualModRev,
-    expectedMinRev: expected.minRev,
-  });
-  if (inBounds && actualSeq > expected.minSeq) {
-    kvModel.set(key, {
-      minSeq: actualSeq,
-      maxSeq: expected.maxSeq,
-      minRev: Math.max(expected.minRev, actualModRev),
+  if (snapSeq > 0) {
+    sdk.always("etcd_mod_revision_preserved", actualModRev >= snapModRev, {
+      key,
+      endpoint: ep,
+      actualModRev,
+      expectedMinRev: snapModRev,
     });
   }
+  if (matchesPending) {
+    current.confirmedSeq = actualSeq;
+    current.confirmedModRev = actualModRev;
+    current.pendingSeqs.clear();
+    current.epoch += 1;
+    recordMutation({ key, rev: actualModRev, kind: "PUT" });
+  }
   sdk.sometimes("etcd_kv_read_ok", true);
+}
+
+async function opWriteBurst(): Promise<void> {
+  // Fire 8 concurrent writes across members to accelerate Raft snapshots (--snapshot-count=40),
+  // compaction churn, and watch event bursts.
+  const tag = nextSeq++;
+  const writes = BURST_KEYS.map(async (key, idx) => {
+    const ep = endpoints[(tag + idx) % endpoints.length];
+    const r = await etcdPost<EtcdPutResp>(
+      ep,
+      "/v3/kv/put",
+      { key: b64(key), value: b64(`b${tag}-${idx}`) },
+      1200
+    );
+    if (r.ok) {
+      observeHeader(r.data.header, r.minRevAtStart, ep);
+      return true;
+    }
+    return false;
+  });
+
+  // Also append one serialized write to STARVE_KEY so the backpressured gRPC watcher can verify
+  // that zero committed events are silently dropped under burst + backpressure (#17529).
+  let starvePromise: Promise<void> = Promise.resolve();
+  if (!inFlightStarve) {
+    inFlightStarve = true;
+    starvePromise = (async () => {
+      try {
+        const sSeq = nextStarveSeq++;
+        const ep = pickEndpoint();
+        const r = await etcdPost<EtcdPutResp>(
+          ep,
+          "/v3/kv/put",
+          { key: b64(STARVE_KEY), value: b64(`s${sSeq}`) },
+          1200
+        );
+        if (r.ok) {
+          observeHeader(r.data.header, r.minRevAtStart, ep);
+          const rev = parseIntSafe(r.data.header?.revision);
+          if (rev > 0) {
+            recordStarveRev(rev);
+          }
+        }
+      } finally {
+        inFlightStarve = false;
+      }
+    })();
+  }
+
+  const [results] = await Promise.all([Promise.all(writes), starvePromise]);
+  if (results.some(Boolean)) {
+    sdk.reachable("etcd_write_burst_ok");
+  }
 }
 
 async function opKvDeleteCycle(): Promise<void> {
@@ -408,9 +670,8 @@ async function opKvDeleteCycle(): Promise<void> {
 
 async function opCompact(): Promise<void> {
   if (maxSeenRevision < 8) return;
-  // Sometimes compact directly on a recent DELETE revision (standard boundary), otherwise a few revs behind head
   const deletes = recentMutations.filter((m) => m.kind === "DELETE" && m.rev > lastCompactedRev);
-  let targetRev = maxSeenRevision - sdk.drawInt(2, 8);
+  let targetRev = maxSeenRevision - sdk.drawInt(2, 10);
   if (deletes.length > 0 && sdk.drawBool(0.5)) {
     targetRev = sdk.randomChoice(deletes).rev;
   }
@@ -448,14 +709,10 @@ async function opCrossMemberHashCheck(): Promise<void> {
   if (minRev >= maxSeenRevision) return;
   const rev = sdk.drawInt(minRev, maxSeenRevision);
 
+  // Use native gRPC Maintenance/HashKV directly (avoids v3.5.0 grpc-gateway /v3/maintenance/hash collision).
   const results = await Promise.all(
     endpoints.map(async (ep) => {
-      const r = await etcdPost<EtcdHashKvResp>(
-        ep,
-        "/v3/maintenance/hash_kv",
-        { revision: String(rev) },
-        1500
-      );
+      const r = await grpcHashKv(ep, rev, 1500);
       return { ep, r };
     })
   );
@@ -464,7 +721,8 @@ async function opCrossMemberHashCheck(): Promise<void> {
   for (const { ep, r } of results) {
     if (r.ok && typeof r.data.hash === "number" && r.data.hash !== 0) {
       const compactRev = parseIntSafe(r.data.compact_revision);
-      if (compactRev <= rev) {
+      const headerRev = parseIntSafe(r.data.header?.revision);
+      if (compactRev <= rev && headerRev >= rev) {
         hashes.set(ep, r.data.hash);
       }
     }
@@ -517,93 +775,154 @@ async function opCompactedTxnRead(): Promise<void> {
   sdk.reachable("etcd_compacted_txn_probed");
 }
 
-async function streamWatch(
-  endpoint: string,
-  createReq: Record<string, unknown>,
-  durationMs: number,
-  onChunk: (chunk: NonNullable<EtcdWatchChunk["result"]>) => void
-): Promise<void> {
-  const ctrl = new AbortController();
-  const timer = durationMs > 0 ? setTimeout(() => ctrl.abort(), durationMs) : null;
-  try {
-    const res = await fetch(`${endpoint}/v3/watch`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ create_request: createReq }),
-      signal: ctrl.signal,
-    });
-    if (!res.ok || !res.body) return;
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let nl = buf.indexOf("\n");
-      while (nl !== -1) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (line.length > 0) {
-          try {
-            const parsed = JSON.parse(line) as EtcdWatchChunk;
-            if (parsed.result) {
-              onChunk(parsed.result);
-            }
-          } catch {
-            // ignore partial/malformed frame on disconnect
-          }
-        }
-        nl = buf.indexOf("\n");
-      }
-    }
-  } catch {
-    // normal abort or transient disconnect
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+interface GrpcWatchOpts {
+  endpoint: string;
+  key: string;
+  prefix?: boolean;
+  startRevision: number;
+  progressNotify?: boolean;
+  durationMs: number;
+  progressRequestIntervalMs?: number;
+  immediateProgressRequest?: boolean;
+  pauseProbability?: number;
+  onResponse: (res: GrpcWatchResp, cancelStream: () => void) => void;
 }
 
-async function backgroundWatcher(endpoint: string, idx: number): Promise<void> {
+async function runGrpcWatch(opts: GrpcWatchOpts): Promise<void> {
+  const client = watchClients.get(opts.endpoint);
+  if (!client) return;
+
+  return new Promise((resolve) => {
+    const stream = client.Watch();
+    let closed = false;
+    let paused = false;
+    let progressTimer: ReturnType<typeof setInterval> | null = null;
+    let durationTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (progressTimer) clearInterval(progressTimer);
+      if (durationTimer) clearTimeout(durationTimer);
+      try {
+        stream.cancel();
+      } catch {
+        // ignore cancel error on already-closed stream
+      }
+      resolve();
+    };
+
+    if (opts.durationMs > 0) {
+      durationTimer = setTimeout(cleanup, opts.durationMs);
+    }
+
+    stream.on("data", (res: GrpcWatchResp) => {
+      if (closed) return;
+      opts.onResponse(res, cleanup);
+
+      if (!closed && !paused && opts.pauseProbability && sdk.drawBool(opts.pauseProbability)) {
+        paused = true;
+        stream.pause();
+        const pauseMs = sdk.drawInt(100, 220);
+        setTimeout(() => {
+          paused = false;
+          if (!closed) {
+            stream.resume();
+            sdk.reachable("etcd_watch_starved_resumed");
+          }
+        }, pauseMs);
+      }
+    });
+
+    stream.on("error", () => cleanup());
+    stream.on("end", () => cleanup());
+
+    const createReq: Record<string, unknown> = {
+      key: Buffer.from(opts.key, "utf8"),
+      start_revision: String(opts.startRevision),
+      progress_notify: opts.progressNotify ?? true,
+    };
+    if (opts.prefix) {
+      createReq.range_end = prefixEndBuf(opts.key);
+    }
+
+    try {
+      stream.write({ create_request: createReq });
+      if (opts.immediateProgressRequest) {
+        stream.write({ progress_request: {} });
+        sdk.reachable("etcd_grpc_watch_progress_sent");
+      }
+      if (opts.progressRequestIntervalMs && opts.progressRequestIntervalMs > 0) {
+        progressTimer = setInterval(() => {
+          if (closed) return;
+          try {
+            stream.write({ progress_request: {} });
+            sdk.reachable("etcd_grpc_watch_progress_sent");
+          } catch {
+            cleanup();
+          }
+        }, opts.progressRequestIntervalMs);
+      }
+    } catch {
+      cleanup();
+    }
+  });
+}
+
+// Active bidirectional gRPC watcher per member: tests Ordered (#15271), Bookmarkable + explicit
+// WatchProgressRequest (#15220), Unique (#17247), and Atomic across historical catch-up & live traffic.
+async function grpcBackgroundWatcher(endpoint: string, idx: number): Promise<void> {
   let startRev = 1;
   while (true) {
     let lastEventRev = 0;
     let lastProgressRev = 0;
+    let prevBatchLastModRev = 0;
     const seenKeys = new Set<string>();
-    const watchStart = startRev;
+    // Periodically reopen from a recent historical revision to exercise unsynced -> synced transition
+    // with immediate client-initiated WatchProgressRequest (#15220).
+    const historicalFloor = Math.max(1, lastCompactedRev + 1, maxSeenRevision - 35);
+    const watchStart = sdk.drawBool(0.4) ? historicalFloor : Math.max(startRev, lastCompactedRev + 1);
 
-    await streamWatch(
+    await runGrpcWatch({
       endpoint,
-      {
-        key: b64("kv/"),
-        range_end: prefixEnd("kv/"),
-        start_revision: String(watchStart),
-        progress_notify: true,
-      },
-      0,
-      (res) => {
+      key: idx === 2 ? "acct/" : "kv/",
+      prefix: true,
+      startRevision: watchStart,
+      progressNotify: true,
+      durationMs: 2500,
+      immediateProgressRequest: true,
+      progressRequestIntervalMs: 80,
+      onResponse: (res, cancelStream) => {
         if (res.canceled) {
           const compactRev = parseIntSafe(res.compact_revision);
           if (compactRev > 0) {
             startRev = compactRev + 1;
           }
+          cancelStream();
           return;
         }
         if (res.created) {
-          sdk.reachable("etcd_watch_created");
+          sdk.reachable("etcd_grpc_watch_created");
           return;
         }
         const headerRev = parseIntSafe(res.header?.revision);
         const events = res.events ?? [];
         if (events.length === 0) {
-          // Progress notification
           if (headerRev > 0) {
-            sdk.reachable("etcd_watch_progress_received");
+            sdk.reachable("etcd_grpc_watch_progress_received");
             if (lastProgressRev > 0) {
-              sdk.always("etcd_watch_progress_monotonic", headerRev >= lastProgressRev, {
+              sdk.always("etcd_grpc_watch_progress_monotonic", headerRev >= lastProgressRev, {
                 endpoint,
                 watcher: idx,
                 prev: lastProgressRev,
+                got: headerRev,
+              });
+            }
+            if (lastEventRev > 0) {
+              sdk.always("etcd_grpc_watch_progress_gte_event", headerRev >= lastEventRev, {
+                endpoint,
+                watcher: idx,
+                lastEventRev,
                 got: headerRev,
               });
             }
@@ -613,16 +932,25 @@ async function backgroundWatcher(endpoint: string, idx: number): Promise<void> {
           return;
         }
 
-        sdk.reachable("etcd_watch_event_received");
+        sdk.reachable("etcd_grpc_watch_event_received");
+        const firstModRev = parseIntSafe(events[0]?.kv?.mod_revision);
+        if (!res.fragment && prevBatchLastModRev > 0 && firstModRev > 0) {
+          sdk.always("etcd_grpc_watch_atomic_revision", firstModRev !== prevBatchLastModRev, {
+            endpoint,
+            watcher: idx,
+            splitRevision: firstModRev,
+          });
+        }
+
         let maxBatchModRev = 0;
         for (const ev of events) {
           const modRev = parseIntSafe(ev.kv?.mod_revision);
-          const key = unb64(ev.kv?.key);
-          const kind = ev.type ?? "PUT";
+          const key = bufToStr(ev.kv?.key);
+          const kind = ev.type === "DELETE" || ev.type === 1 ? "DELETE" : "PUT";
           if (modRev <= 0) continue;
 
-          // 1. Events must never travel backwards in revision (#15271)
-          sdk.always("etcd_watch_revision_monotonic", modRev >= lastEventRev, {
+          // 1. Ordered: events must never travel backwards in revision (#15271)
+          sdk.always("etcd_grpc_watch_revision_monotonic", modRev >= lastEventRev, {
             endpoint,
             watcher: idx,
             key,
@@ -630,9 +958,9 @@ async function backgroundWatcher(endpoint: string, idx: number): Promise<void> {
             lastEventRev,
           });
 
-          // 2. Progress notify at P must never be followed by event at modRev <= P (#15220)
+          // 2. Bookmarkable: progress notify at P must never be followed by event at modRev <= P (#15220)
           if (lastProgressRev > 0) {
-            sdk.always("etcd_watch_progress_synced", modRev > lastProgressRev, {
+            sdk.always("etcd_grpc_watch_progress_synced", modRev > lastProgressRev, {
               endpoint,
               watcher: idx,
               key,
@@ -641,10 +969,10 @@ async function backgroundWatcher(endpoint: string, idx: number): Promise<void> {
             });
           }
 
-          // 3. No duplicate (key, modRev, kind) on the same watch stream (#17247)
+          // 3. Unique: no duplicate (key, modRev, kind) on the same watch stream (#17247)
           const tupleKey = `${key}@${modRev}:${kind}`;
           const isDup = seenKeys.has(tupleKey);
-          sdk.always("etcd_watch_no_duplicate_event", !isDup, {
+          sdk.always("etcd_grpc_watch_no_duplicate_event", !isDup, {
             endpoint,
             watcher: idx,
             key,
@@ -656,68 +984,179 @@ async function backgroundWatcher(endpoint: string, idx: number): Promise<void> {
 
           if (modRev > maxBatchModRev) maxBatchModRev = modRev;
         }
-        if (maxBatchModRev > lastEventRev) lastEventRev = maxBatchModRev;
-        if (maxBatchModRev + 1 > startRev) startRev = maxBatchModRev + 1;
-      }
-    );
+        if (maxBatchModRev > 0) {
+          prevBatchLastModRev = maxBatchModRev;
+          if (maxBatchModRev > lastEventRev) lastEventRev = maxBatchModRev;
+          if (maxBatchModRev + 1 > startRev) startRev = maxBatchModRev + 1;
+        }
+      },
+    });
 
-    await sleep(150);
+    await sleep(100);
   }
 }
 
-// Generic Watch API probe: watching from a future revision must never deliver events < startRev (#20221)
+// Slow / backpressured gRPC watcher on STARVE_KEY: pauses/resumes stream reading while write bursts
+// push revisions forward, verifying etcd's Reliable watch guarantee (#17529).
+async function grpcSlowStarvedWatcher(): Promise<void> {
+  while (true) {
+    const ep = pickEndpoint();
+    const watchStart = Math.max(1, lastCompactedRev + 1);
+    let firstSeenRev = 0;
+    let canceled = false;
+    const seenRevs = new Set<number>();
+
+    await runGrpcWatch({
+      endpoint: ep,
+      key: STARVE_KEY,
+      prefix: false,
+      startRevision: watchStart,
+      progressNotify: true,
+      durationMs: 3000,
+      progressRequestIntervalMs: 160,
+      pauseProbability: 0.4,
+      onResponse: (res, cancelStream) => {
+        if (res.canceled) {
+          canceled = true;
+          cancelStream();
+          return;
+        }
+        if (res.created) return;
+
+        const events = res.events ?? [];
+        for (const ev of events) {
+          const modRev = parseIntSafe(ev.kv?.mod_revision);
+          if (modRev <= 0) continue;
+          seenRevs.add(modRev);
+          if (firstSeenRev === 0) {
+            firstSeenRev = modRev;
+          } else if (!canceled) {
+            // Every confirmed PUT to STARVE_KEY strictly between firstSeenRev and modRev must have arrived!
+            for (const committed of starveCommittedRevs) {
+              if (committed > firstSeenRev && committed < modRev && !seenRevs.has(committed)) {
+                sdk.always("etcd_watch_starved_no_lost_events", false, {
+                  endpoint: ep,
+                  key: STARVE_KEY,
+                  firstSeenRev,
+                  missingRev: committed,
+                  observedModRev: modRev,
+                  lastCompactedRev,
+                });
+                break;
+              }
+            }
+          }
+        }
+
+        if (events.length === 0 && firstSeenRev > 0 && !canceled) {
+          const progressRev = parseIntSafe(res.header?.revision);
+          if (progressRev > firstSeenRev) {
+            for (const committed of starveCommittedRevs) {
+              if (committed > firstSeenRev && committed <= progressRev && !seenRevs.has(committed)) {
+                sdk.always("etcd_watch_starved_no_lost_events", false, {
+                  endpoint: ep,
+                  key: STARVE_KEY,
+                  firstSeenRev,
+                  missingRev: committed,
+                  progressRev,
+                  lastCompactedRev,
+                });
+                break;
+              }
+            }
+          }
+        }
+      },
+    });
+
+    await sleep(120);
+  }
+}
+
+// Multi-member future-revision gRPC Watch probe (#20221, Antithesis):
+// Opens gRPC watches on ALL 3 members simultaneously at start_revision = maxSeenRevision + offset
+// with progress_notify + explicit progress_request, asserting no old events (< startRev) or
+// bookmarkability violations.
 async function opWatchFutureProbe(): Promise<void> {
   if (maxSeenRevision < 3) return;
-  const ep = pickEndpoint();
-  const offset = sdk.drawInt(5, 80);
+  const offsets = [0, 1, 2, 5, 25];
+  const offset = sdk.randomChoice(offsets);
   const startRev = maxSeenRevision + offset;
-  let lastProgRev = 0;
 
-  await streamWatch(
-    ep,
-    {
-      key: b64("kv/"),
-      range_end: prefixEnd("kv/"),
-      start_revision: String(startRev),
-      progress_notify: true,
-    },
-    350,
-    (res) => {
-      if (res.created || res.canceled) return;
-      const events = res.events ?? [];
-      for (const ev of events) {
-        const modRev = parseIntSafe(ev.kv?.mod_revision);
-        if (modRev > 0) {
-          sdk.always("etcd_watch_future_no_old_events", modRev >= startRev, {
-            endpoint: ep,
-            startRev,
-            modRev,
-            key: unb64(ev.kv?.key),
-          });
-        }
-      }
-      if (events.length === 0) {
-        const hRev = parseIntSafe(res.header?.revision);
-        if (hRev > 0) {
-          // Per #20221: a watch on a future revision should not emit progress notifications
-          // that regress or contradict prior progress notifications
-          if (lastProgRev > 0) {
-            sdk.always("etcd_watch_future_progress_monotonic", hRev >= lastProgRev, {
-              endpoint: ep,
-              startRev,
-              prev: lastProgRev,
-              got: hRev,
-            });
+  await Promise.all(
+    endpoints.map(async (ep) => {
+      let lastProgRev = 0;
+      let lastEventRev = 0;
+
+      await runGrpcWatch({
+        endpoint: ep,
+        key: "kv/",
+        prefix: true,
+        startRevision: startRev,
+        progressNotify: true,
+        durationMs: 350,
+        immediateProgressRequest: true,
+        progressRequestIntervalMs: 120,
+        onResponse: (res, cancelStream) => {
+          if (res.canceled) {
+            cancelStream();
+            return;
           }
-          if (hRev > lastProgRev) lastProgRev = hRev;
-        }
-      }
-    }
+          if (res.created) return;
+
+          const events = res.events ?? [];
+          for (const ev of events) {
+            const modRev = parseIntSafe(ev.kv?.mod_revision);
+            if (modRev > 0) {
+              sdk.always("etcd_watch_future_no_old_events", modRev >= startRev, {
+                endpoint: ep,
+                startRev,
+                offset,
+                modRev,
+                key: bufToStr(ev.kv?.key),
+              });
+              if (lastProgRev > 0) {
+                sdk.always("etcd_watch_future_progress_synced", modRev > lastProgRev, {
+                  endpoint: ep,
+                  startRev,
+                  modRev,
+                  lastProgRev,
+                });
+              }
+              if (modRev > lastEventRev) lastEventRev = modRev;
+            }
+          }
+
+          if (events.length === 0) {
+            const hRev = parseIntSafe(res.header?.revision);
+            if (hRev > 0) {
+              if (lastProgRev > 0) {
+                sdk.always("etcd_watch_future_progress_monotonic", hRev >= lastProgRev, {
+                  endpoint: ep,
+                  startRev,
+                  prev: lastProgRev,
+                  got: hRev,
+                });
+              }
+              if (lastEventRev > 0) {
+                sdk.always("etcd_watch_future_progress_gte_event", hRev >= lastEventRev, {
+                  endpoint: ep,
+                  startRev,
+                  lastEventRev,
+                  got: hRev,
+                });
+              }
+              if (hRev > lastProgRev) lastProgRev = hRev;
+            }
+          }
+        },
+      });
+    })
   );
   sdk.reachable("etcd_watch_future_probed");
 }
 
-// Generic Watch API probe: opening a watch at a known committed revision R (including delete/compaction
+// Generic Watch API probe: opening a gRPC watch at a known committed revision R (including delete/compaction
 // boundaries) must either cancel as compacted OR deliver the event at R before advancing past R (#18089/#19179).
 async function opWatchBoundaryProbe(): Promise<void> {
   if (recentMutations.length === 0) return;
@@ -728,17 +1167,19 @@ async function opWatchBoundaryProbe(): Promise<void> {
   let sawTarget = false;
   let canceled = false;
 
-  await streamWatch(
-    ep,
-    {
-      key: b64(candidate.key),
-      start_revision: String(candidate.rev),
-      progress_notify: true,
-    },
-    350,
-    (res) => {
+  await runGrpcWatch({
+    endpoint: ep,
+    key: candidate.key,
+    prefix: false,
+    startRevision: candidate.rev,
+    progressNotify: true,
+    durationMs: 350,
+    immediateProgressRequest: true,
+    progressRequestIntervalMs: 120,
+    onResponse: (res, cancelStream) => {
       if (res.canceled) {
         canceled = true;
+        cancelStream();
         return;
       }
       if (res.created) return;
@@ -772,8 +1213,8 @@ async function opWatchBoundaryProbe(): Promise<void> {
           });
         }
       }
-    }
-  );
+    },
+  });
 }
 
 async function opBankTransfer(): Promise<void> {
@@ -976,6 +1417,7 @@ async function opVerifyAll(): Promise<void> {
 const WORKLOAD_FEATURES = [
   "kv_put",
   "kv_read",
+  "write_burst",
   "kv_delete",
   "bank_transfer",
   "cas_lock_race",
@@ -990,11 +1432,12 @@ type WorkloadFeature = (typeof WORKLOAD_FEATURES)[number];
 async function workerLoop(enabled: Record<WorkloadFeature, boolean>): Promise<void> {
   while (true) {
     const weighted: Array<readonly [number, () => Promise<void>]> = [];
-    if (enabled.kv_put) weighted.push([22, opKvPut]);
-    if (enabled.kv_read) weighted.push([18, opKvReadCheck]);
-    if (enabled.kv_delete) weighted.push([12, opKvDeleteCycle]);
-    if (enabled.bank_transfer) weighted.push([16, opBankTransfer]);
-    if (enabled.cas_lock_race) weighted.push([10, opCasLockRace]);
+    if (enabled.kv_put) weighted.push([20, opKvPut]);
+    if (enabled.kv_read) weighted.push([16, opKvReadCheck]);
+    if (enabled.write_burst) weighted.push([16, opWriteBurst]);
+    if (enabled.kv_delete) weighted.push([10, opKvDeleteCycle]);
+    if (enabled.bank_transfer) weighted.push([14, opBankTransfer]);
+    if (enabled.cas_lock_race) weighted.push([8, opCasLockRace]);
     if (enabled.lease_cycle) weighted.push([8, opLeaseCycle]);
     if (enabled.compact) weighted.push([10, opCompact]);
     if (enabled.defrag) weighted.push([6, opDefrag]);
@@ -1006,11 +1449,11 @@ async function workerLoop(enabled: Record<WorkloadFeature, boolean>): Promise<vo
       weighted.push([10, opWatchFutureProbe]);
       weighted.push([10, opWatchBoundaryProbe]);
     }
-    weighted.push([12, opVerifyAll]);
+    weighted.push([10, opVerifyAll]);
 
     const action = sdk.drawWeighted(weighted);
     await action();
-    await sleep(sdk.randomInt(15) + 5);
+    await sleep(sdk.randomInt(12) + 3);
   }
 }
 
@@ -1021,25 +1464,27 @@ async function main(): Promise<void> {
   sdk.reachable("etcd_setup_done");
   sdk.setupComplete();
 
-  // Start background streaming watchers on all 3 members
+  // Start bidirectional gRPC watchers on all 3 members + slow/backpressured watcher
   for (let i = 0; i < endpoints.length; i++) {
-    void backgroundWatcher(endpoints[i], i);
+    void grpcBackgroundWatcher(endpoints[i], i);
   }
+  void grpcSlowStarvedWatcher();
 
   const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
   const features =
     prepared.engine === "swarm"
       ? sdk.swarmFeatures(WORKLOAD_FEATURES, {
-          minActive: 4,
-          allOnProbability: 0.25,
+          minActive: 5,
+          allOnProbability: 0.3,
           probabilities: {
             kv_put: 0.9,
             kv_read: 0.85,
+            write_burst: 0.85,
             kv_delete: 0.75,
             compact: 0.75,
             defrag: 0.65,
-            hash_check: 0.8,
-            watch_probes: 0.8,
+            hash_check: 0.85,
+            watch_probes: 0.85,
           },
         })
       : (Object.fromEntries(WORKLOAD_FEATURES.map((f) => [f, true])) as Record<

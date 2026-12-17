@@ -1,0 +1,71 @@
+syntax = "proto3";
+package etcdserverpb;
+
+import "mvccpb.proto";
+
+service Watch {
+  rpc Watch(stream WatchRequest) returns (stream WatchResponse);
+}
+
+service Maintenance {
+  rpc HashKV(HashKVRequest) returns (HashKVResponse);
+}
+
+message ResponseHeader {
+  uint64 cluster_id = 1;
+  uint64 member_id = 2;
+  int64 revision = 3;
+  uint64 raft_term = 4;
+}
+
+message HashKVRequest {
+  int64 revision = 1;
+}
+
+message HashKVResponse {
+  ResponseHeader header = 1;
+  uint32 hash = 2;
+  int64 compact_revision = 3;
+}
+
+message WatchRequest {
+  oneof request_union {
+    WatchCreateRequest create_request = 1;
+    WatchCancelRequest cancel_request = 2;
+    WatchProgressRequest progress_request = 3;
+  }
+}
+
+message WatchCreateRequest {
+  bytes key = 1;
+  bytes range_end = 2;
+  int64 start_revision = 3;
+  bool progress_notify = 4;
+
+  enum FilterType {
+    NOPUT = 0;
+    NODELETE = 1;
+  }
+  repeated FilterType filters = 5;
+  bool prev_kv = 6;
+  int64 watch_id = 7;
+  bool fragment = 8;
+}
+
+message WatchCancelRequest {
+  int64 watch_id = 1;
+}
+
+message WatchProgressRequest {
+}
+
+message WatchResponse {
+  ResponseHeader header = 1;
+  int64 watch_id = 2;
+  bool created = 3;
+  bool canceled = 4;
+  int64 compact_revision = 5;
+  string cancel_reason = 6;
+  bool fragment = 7;
+  repeated mvccpb.Event events = 11;
+}

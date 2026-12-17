@@ -145,9 +145,9 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256M
-          cpus: "0.5"
-          pids: 128
+          memory: 384M
+          cpus: "0.75"
+          pids: 256
     labels:
       savescum.role: driver
       savescum.setup_complete: manual
