@@ -1,6 +1,6 @@
 import * as dns from "node:dns/promises";
 import * as fs from "node:fs";
-import * as sdk from "./savescum.ts";
+import * as sdk from "@jakubsokolowski/savescum";
 
 const ETCD_SRV_NAME = process.env.ETCD_SRV_NAME ?? "_etcd-client._tcp.etcd.default";
 const ETCD_PORT_SRV_NAME = process.env.ETCD_PORT_SRV_NAME ?? "_2379._tcp.etcd.default";
